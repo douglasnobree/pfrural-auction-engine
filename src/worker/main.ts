@@ -1,6 +1,7 @@
 import { config } from '../config.js';
 import { BiddingService } from '../application/bidding/bidding.service.js';
 import { ManagerService } from '../application/manager/manager.service.js';
+import { DomainError } from '../domain/errors.js';
 import { Database } from '../infrastructure/database/db.js';
 import { ConsumerInbox } from '../infrastructure/messaging/inbox.js';
 import { OutboxPublisher } from '../infrastructure/messaging/outbox.publisher.js';
@@ -21,13 +22,13 @@ const closeDueLots = async (): Promise<void> => {
       endsAt: { lte: new Date() },
       auction: { OR: [{ mode: { not: 'LIVE' } }, { status: 'RUNNING' }] },
     },
-    select: { id: true },
+    select: { id: true, version: true },
     take: 100,
   });
   for (const lot of due) {
     const failureKey = `worker:lot-close:${lot.id}`;
     try {
-      const result = await bidding.closeLot(lot.id, `timer:${lot.id}`);
+      const result = await bidding.closeLot(lot.id, `timer:${lot.id}`, undefined, lot.version);
       logRecovered('worker', 'lot.close.recovered', failureKey, { lotId: lot.id });
       logEvent('info', 'worker', 'lot.closed', {
         lotId: lot.id,
@@ -39,6 +40,7 @@ const closeDueLots = async (): Promise<void> => {
         trigger: 'timer',
       });
     } catch (error) {
+      if (error instanceof DomainError && error.code === 'VERSION_CONFLICT') continue;
       logRepeatedFailure('worker', 'lot.close.failed', failureKey, error, { lotId: lot.id });
     }
   }
@@ -54,6 +56,10 @@ const runLifecycle = async (): Promise<void> => {
       logEvent('info', 'worker', 'lifecycle.prebid_windows_expired', preBid);
     }
     await closeDueLots();
+    const finishedTimedAuctions = await manager.finishExpiredTimedAuctions();
+    if (finishedTimedAuctions > 0) {
+      logEvent('info', 'worker', 'lifecycle.timed_auctions_finished', { count: finishedTimedAuctions });
+    }
     logRecovered('worker', 'lifecycle.recovered', 'worker:lifecycle');
   } catch (error) {
     logRepeatedFailure('worker', 'lifecycle.failed', 'worker:lifecycle', error);

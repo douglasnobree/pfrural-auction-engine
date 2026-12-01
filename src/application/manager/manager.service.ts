@@ -90,6 +90,44 @@ export class ManagerService {
     return { finishedAuctions, pausedLiveLots };
   }
 
+  async finishExpiredTimedAuctions(now = new Date()): Promise<number> {
+    const eligible: Prisma.AuctionExecutionWhereInput = {
+      mode: 'TIMED',
+      status: { in: ['SCHEDULED', 'RUNNING', 'PAUSED'] },
+      startsAt: { lte: now },
+      lots: {
+        some: { endsAt: { lte: now }, status: { in: ['SOLD', 'UNSOLD'] } },
+        none: { status: { notIn: ['SOLD', 'UNSOLD', 'CANCELLED'] } },
+      },
+    };
+    const candidates = await this.database.prisma.auctionExecution.findMany({
+      where: eligible, select: { id: true }, take: 100,
+    });
+
+    let finished = 0;
+    for (const { id } of candidates) {
+      const closed = await this.database.transaction(async (client) => {
+        await client.$queryRaw`SELECT id FROM auction_execution WHERE id = ${id}::uuid FOR UPDATE`;
+        const auction = await client.auctionExecution.findFirst({
+          where: { id, ...eligible }, select: { externalAuctionId: true, version: true },
+        });
+        if (!auction) return false;
+
+        const version = auction.version + 1n;
+        await client.auctionExecution.update({ where: { id }, data: { status: 'FINISHED', version } });
+        await appendDomainEvent(client, {
+          eventType: 'auction.closed', routingKey: 'auction.closed', aggregateType: 'auction_execution',
+          aggregateId: id, auctionId: id, aggregateVersion: version, correlationId: `timed-finish:${id}`,
+          actorId: 'system:auction-lifecycle', writeEventLog: false,
+          payload: { auctionId: id, externalAuctionId: auction.externalAuctionId, status: 'FINISHED', version: version.toString(), serverTime: now.toISOString() },
+        });
+        return true;
+      });
+      if (closed) finished += 1;
+    }
+    return finished;
+  }
+
   private async resumeCurrentLiveLot(
     auctionId: string,
     actorId: string,

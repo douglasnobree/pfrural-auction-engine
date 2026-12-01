@@ -1,10 +1,58 @@
 import { describe, expect, it } from 'vitest';
+import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import { createApp } from './app.js';
 
 const runIntegration = process.env.RUN_INTEGRATION_TESTS === 'true';
 
 describe.skipIf(!runIntegration)('auction engine API integration', () => {
+  it('finishes a timed auction once, after its last active lot closes', async () => {
+    const { app, context } = await createApp();
+    const startedAt = new Date('2026-12-01T17:00:00Z');
+    const firstDeadline = new Date('2026-12-01T18:00:00Z');
+    const lastDeadline = new Date('2026-12-01T19:00:00Z');
+    const externalAuctionId = `integration-timed-${randomUUID()}`;
+    try {
+      await context.executions.publish({
+        externalAuctionId,
+        title: 'Timed auction with distinct deadlines',
+        mode: 'TIMED',
+        regulationVersion: 'v1',
+        startsAt: startedAt.toISOString(),
+        lots: [firstDeadline, lastDeadline].map((deadline, index) => ({
+          externalLotId: `lot-${index + 1}`,
+          lotNumber: index + 1,
+          title: `Lot ${index + 1}`,
+          endsAt: deadline.toISOString(),
+        })),
+      }, externalAuctionId);
+      const auction = await context.database.prisma.auctionExecution.findUniqueOrThrow({
+        where: { externalAuctionId }, include: { lots: { orderBy: { lotNumber: 'asc' } } },
+      });
+
+      await context.bidding.closeLot(auction.lots[0]!.id, 'first-timer');
+      await context.manager.finishExpiredTimedAuctions(firstDeadline);
+      expect(await context.queries.getAuctionSnapshot(auction.id)).toMatchObject({ auction: { status: 'SCHEDULED' } });
+
+      await context.bidding.closeLot(auction.lots[1]!.id, 'last-timer');
+      await Promise.all([
+        context.manager.finishExpiredTimedAuctions(lastDeadline),
+        context.manager.finishExpiredTimedAuctions(lastDeadline),
+      ]);
+      expect(await context.queries.getAuctionSnapshot(auction.id)).toMatchObject({ auction: { status: 'FINISHED' } });
+      expect(await context.database.prisma.outboxEvent.count({
+        where: { auctionId: auction.id, eventType: 'auction.closed' },
+      })).toBe(1);
+    } finally {
+      await context.executions.purge(externalAuctionId);
+      context.realtime.close();
+      await app.close();
+      await context.rabbit.close();
+      await context.redis.close();
+      await context.database.close();
+    }
+  });
+
   it('emits private, idempotent participant notifications for proxy leadership and the winner', async () => {
     const { app, context } = await createApp();
     try {
@@ -93,8 +141,8 @@ describe.skipIf(!runIntegration)('auction engine API integration', () => {
       const firstPurchase = await app.inject(purchase);
       const replayedPurchase = await app.inject(purchase);
       expect(firstPurchase.statusCode).toBe(200);
-      expect(firstPurchase.json()).toMatchObject({ status: 'ACCEPTED', lotStatus: 'SOLD', sold: true, currentPriceCents: '75000', winningAmountCents: '75000' });
-      expect(replayedPurchase.json()).toMatchObject({ bidRequestId: firstPurchase.json().bidRequestId, lotStatus: 'SOLD', winnerAwardId: firstPurchase.json().winnerAwardId });
+      expect(firstPurchase.json()).toMatchObject({ status: 'SOLD', lotStatus: 'SOLD', sold: true, fixedPriceCents: '75000', winningAmountCents: '75000' });
+      expect(replayedPurchase.json()).toEqual(firstPurchase.json());
 
       const laterPurchase = await app.inject({
         method: 'POST',
@@ -107,10 +155,17 @@ describe.skipIf(!runIntegration)('auction engine API integration', () => {
 
       const history = await app.inject({ method: 'GET', url: `/v1/lots/${lot.id}/bids?limit=10` });
       expect(history.statusCode).toBe(200);
-      expect(history.json().items).toHaveLength(1);
-      expect(history.json().items[0]).toMatchObject({ amountCents: '75000' });
+      expect(history.json().items).toEqual([]);
+      const sales = await app.inject({
+        method: 'GET', url: `/v1/manager/auctions/${auction.id}/shopping-sales`,
+        headers: { 'x-user-id': 'shopping-manager', 'x-actor-role': 'manager' },
+      });
+      expect(sales.statusCode).toBe(200);
+      expect(sales.json().items).toEqual([expect.objectContaining({
+        saleId: firstPurchase.json().winnerAwardId, participantId: 'shopping-owner', amountCents: '75000',
+      })]);
       const snapshot = await app.inject({ method: 'GET', url: `/v1/auctions/${auction.id}/snapshot` });
-      expect(snapshot.json().lots[0]).toMatchObject({ status: 'SOLD', currentPriceCents: '75000', availableQuantity: 0, winningAmountCents: '75000' });
+      expect(snapshot.json().lots[0]).toMatchObject({ status: 'SOLD', fixedPriceCents: '75000', availableQuantity: 0, winningAmountCents: '75000' });
     } finally {
       context.realtime.close();
       await app.close();
