@@ -20,6 +20,7 @@ import { RabbitMq } from '../infrastructure/messaging/rabbitmq.js';
 import { RedisService } from '../infrastructure/redis/redis.service.js';
 import { SandboxService } from '../application/sandbox/sandbox.service.js';
 import { isPublicRealtimeEvent } from '../domain/public-events.js';
+import { managerSaleBody, managerScheduleBody } from './contracts.js';
 import { logEvent, logRecovered, logRepeatedFailure } from '../infrastructure/logging/logger.js';
 
 export interface AppContext {
@@ -164,7 +165,11 @@ export async function createApp(context = createContext()): Promise<{ app: Fasti
     try { await context.database.prisma.$queryRaw`SELECT 1`; return { status: 'ready' }; } catch { return reply.code(503).send({ status: 'not_ready' }); }
   });
   app.get('/v1/auctions/:auctionId/snapshot', async (request) => context.queries.getAuctionSnapshot(auctionParam.parse(request.params).auctionId));
-  app.get('/v1/internal/auctions/by-external/:externalAuctionId/snapshot', async (request) => { internalRequest(request); return context.queries.getAuctionSnapshotByExternalId(String((request.params as { externalAuctionId: string }).externalAuctionId)); });
+  app.get('/v1/internal/auctions/by-external/:externalAuctionId/snapshot', async (request) => {
+    internalRequest(request);
+    const includeBuyerIds = (request.query as { includeBuyerIds?: string }).includeBuyerIds === 'true';
+    return context.queries.getAuctionSnapshotByExternalId(String((request.params as { externalAuctionId: string }).externalAuctionId), includeBuyerIds);
+  });
   app.get('/v1/internal/lots/by-external/:externalLotId', async (request) => { internalRequest(request); const params = z.object({ externalLotId: z.string().min(1) }).parse(request.params); return context.queries.getLotByExternalId(externalLotQuery.parse(request.query).externalAuctionId, params.externalLotId); });
   app.post('/v1/internal/executions/publish', async (request) => { internalRequest(request); return context.executions.publish(parseBody(publishExecutionBody, request.body), correlationId(request)); });
   app.delete('/v1/internal/auctions/by-external/:externalAuctionId', async (request) => {
@@ -217,13 +222,22 @@ export async function createApp(context = createContext()): Promise<{ app: Fasti
   });
 
   app.post('/v1/manager/auctions/:id/:action', async (request) => {
-    const actor = managerFromRequest(request); const { id, action } = z.object({ id: z.string().uuid(), action: z.enum(['start', 'pause', 'resume', 'finish']) }).parse(request.params); const body = parseBody(managerBody, request.body);
+    const actor = managerFromRequest(request); const { id, action } = z.object({ id: z.string().uuid(), action: z.enum(['start', 'pause', 'resume', 'finish', 'extend']) }).parse(request.params);
+    if (action === 'extend') {
+      const body = parseBody(managerScheduleBody.required({ endsAt: true }), request.body);
+      return context.manager.extendAuction(id, new Date(body.endsAt), actor.userId, idempotencyKey(request), body.expectedVersion ? BigInt(body.expectedVersion) : undefined, correlationId(request));
+    }
+    const body = parseBody(managerBody, request.body);
     return context.manager.auctionCommand(id, action, actor.userId, idempotencyKey(request), body.expectedVersion ? BigInt(body.expectedVersion) : undefined, correlationId(request));
   });
   app.post('/v1/manager/lots/:lotId/:action', async (request) => {
-    const actor = managerFromRequest(request); const { lotId, action } = z.object({ lotId: z.string().uuid(), action: z.enum(['open', 'pause', 'resume', 'announce', 'withdraw', 'sell']) }).parse(request.params); const body = parseBody(managerBody, request.body);
-    if (action === 'sell') return context.manager.sellLot(lotId, actor.userId, idempotencyKey(request), body.expectedVersion ? BigInt(body.expectedVersion) : undefined, correlationId(request));
-    return context.manager.lotCommand(lotId, action, actor.userId, idempotencyKey(request), body.expectedVersion ? BigInt(body.expectedVersion) : undefined, correlationId(request));
+    const actor = managerFromRequest(request); const { lotId, action } = z.object({ lotId: z.string().uuid(), action: z.enum(['open', 'pause', 'resume', 'announce', 'withdraw', 'sell', 'reopen', 'replace-sale']) }).parse(request.params);
+    if (action === 'replace-sale') return context.bidding.replaceSale(lotId, actor.userId, idempotencyKey(request), correlationId(request), parseBody(managerSaleBody, request.body));
+    const body = parseBody(managerScheduleBody, request.body);
+    const version = body.expectedVersion ? BigInt(body.expectedVersion) : undefined;
+    if (action === 'reopen') return context.bidding.reopenSoldLot(lotId, actor.userId, idempotencyKey(request), version, correlationId(request), body.endsAt ? new Date(body.endsAt) : undefined, body.reason);
+    if (action === 'sell') return context.manager.sellLot(lotId, actor.userId, idempotencyKey(request), version, correlationId(request));
+    return context.manager.lotCommand(lotId, action, actor.userId, idempotencyKey(request), version, correlationId(request));
   });
   app.post('/v1/manager/lots/:lotId/floor-bids', async (request) => {
     const actor = managerFromRequest(request); const { lotId } = lotParam.parse(request.params); const body = parseBody(floorBidBody, request.body);

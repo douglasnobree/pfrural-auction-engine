@@ -5,6 +5,7 @@ export function asBigInt(value: unknown): bigint {
 }
 
 export function asDate(value: unknown): Date | null {
+  if (value instanceof Date) return value;
   return value === null || value === undefined ? null : new Date(String(value));
 }
 

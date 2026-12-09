@@ -166,6 +166,145 @@ describe.skipIf(!runIntegration)('auction engine API integration', () => {
       })]);
       const snapshot = await app.inject({ method: 'GET', url: `/v1/auctions/${auction.id}/snapshot` });
       expect(snapshot.json().lots[0]).toMatchObject({ status: 'SOLD', fixedPriceCents: '75000', availableQuantity: 0, winningAmountCents: '75000' });
+
+      const reopen = {
+        method: 'POST' as const, url: `/v1/manager/lots/${lot.id}/reopen`,
+        headers: { 'x-user-id': 'shopping-manager', 'x-actor-role': 'manager', 'idempotency-key': `${integrationKey}-reopen` },
+        payload: { expectedVersion: firstPurchase.json().version },
+      };
+      const settlementId = firstPurchase.json().settlementId;
+      await context.database.prisma.settlement.update({ where: { id: settlementId }, data: { status: 'PAID' } });
+
+      const [returned, repeated] = await Promise.all([app.inject(reopen), app.inject(reopen)]);
+      expect(returned.statusCode).toBe(200);
+      expect(repeated.json()).toEqual(returned.json());
+      expect(returned.json()).toMatchObject({ status: 'OPEN', availableQuantity: 1, winnerName: null, winningAmountCents: null, endsAt: null });
+      expect(await context.database.prisma.winnerAward.findUniqueOrThrow({ where: { id: firstPurchase.json().winnerAwardId }, include: { settlement: true } })).toMatchObject({ activeLotId: null, settlement: { id: settlementId, status: 'PAID' } });
+      expect((await app.inject(purchase)).json().error.code).toBe('SHOPPING_PURCHASE_CANCELLED');
+      expect((await app.inject({ method: 'GET', url: `/v1/manager/auctions/${auction.id}/shopping-sales`, headers: reopen.headers })).json().items).toHaveLength(0);
+      expect(await context.database.prisma.auctionEventLog.count({ where: { lotId: lot.id, eventType: 'lot.reopened' } })).toBe(1);
+
+      const secondPurchase = await app.inject({ ...purchase, headers: { 'x-user-id': 'shopping-second', 'idempotency-key': `${integrationKey}-new-sale` } });
+      expect(secondPurchase.statusCode).toBe(200);
+      expect(secondPurchase.json().winnerAwardId).not.toBe(firstPurchase.json().winnerAwardId);
+      await context.database.prisma.auctionExecution.update({ where: { id: auction.id }, data: { endsAt: new Date(Date.now() - 1000) } });
+      const lateReturn = await app.inject({ ...reopen, headers: { ...reopen.headers, 'idempotency-key': `${integrationKey}-late` }, payload: { expectedVersion: secondPurchase.json().version } });
+      expect(lateReturn.json().error.code).toBe('LOT_REOPEN_AUCTION_CLOSED');
+
+      await context.manager.auctionCommand(auction.id, 'finish', 'shopping-manager', `${integrationKey}-finish`, undefined, integrationKey);
+      const adjust = {
+        ...reopen, url: `/v1/manager/lots/${lot.id}/replace-sale`,
+        headers: { ...reopen.headers, 'idempotency-key': `${integrationKey}-replace-sale` },
+        payload: { expectedVersion: secondPurchase.json().version, participantId: 'shopping-owner', displayName: 'Comprador substituto', amountCents: '80000', reason: 'Desistência do comprador anterior' },
+      };
+      const corrected = await app.inject(adjust);
+      expect(corrected.statusCode).toBe(200);
+      expect((await app.inject(adjust)).json()).toEqual(corrected.json());
+      expect(corrected.json()).toMatchObject({ status: 'SOLD', winnerName: 'Comprador substituto', winningAmountCents: '80000' });
+      expect(await context.queries.getAuctionSnapshot(auction.id)).toMatchObject({ auction: { status: 'FINISHED' }, lots: [{ winnerName: 'Comprador substituto', winningAmountCents: '80000' }] });
+      const official = await context.queries.getAuctionSnapshot(auction.id, true);
+      expect(official.lots).toMatchObject([{ winnerParticipantId: 'shopping-owner' }]);
+      expect((await context.bidding.listShoppingSales(auction.id)).items).toMatchObject([{ participantId: 'shopping-owner', amountCents: '80000' }]);
+
+      const newEnd = new Date(Date.now() + 45 * 60 * 1000).toISOString();
+      const reopenAfterFinish = await app.inject({ ...reopen, headers: { ...reopen.headers, 'idempotency-key': `${integrationKey}-reopen-finished` }, payload: { expectedVersion: corrected.json().version, endsAt: newEnd } });
+      expect(reopenAfterFinish.statusCode).toBe(200);
+      expect(reopenAfterFinish.json()).toMatchObject({ auctionStatus: 'RUNNING', auctionEndsAt: newEnd, status: 'OPEN' });
+      const thirdBuyer = await app.inject({ ...purchase, headers: { 'x-user-id': 'shopping-second', 'idempotency-key': `${integrationKey}-after-reopening` } });
+      expect(thirdBuyer.statusCode).toBe(200);
+      expect(await context.database.prisma.winnerAward.count({ where: { lotId: lot.id, supersededAt: { not: null } } })).toBe(3);
+    } finally {
+      context.realtime.close();
+      await app.close();
+      await context.rabbit.close();
+      await context.redis.close();
+      await context.database.close();
+    }
+  });
+
+  it('extends the live deadline without losing bids and closes at the new deadline', async () => {
+    const { app, context } = await createApp();
+    const key = `integration-extend-${randomUUID()}`;
+    try {
+      const sandbox = await context.sandbox.create({ participantId: 'extend-bidder', lotCount: 1, idempotencyKey: key }, key);
+      const auctionId = String(sandbox.auctionId);
+      const auction = await context.database.prisma.auctionExecution.update({ where: { id: auctionId }, data: { mode: 'LIVE', endsAt: null }, include: { lots: true } });
+      const lot = auction.lots[0]!;
+      await context.bidding.placeBid({ lotId: lot.id, userId: 'extend-bidder', amountCents: '15000', idempotencyKey: `${key}-bid`, correlationId: key });
+      const newDeadline = new Date(Date.now() + 60 * 60 * 1000);
+      const extend = {
+        method: 'POST' as const, url: `/v1/manager/auctions/${auctionId}/extend`,
+        headers: { 'x-user-id': 'extend-manager', 'x-actor-role': 'manager', 'idempotency-key': `${key}-extend` },
+        payload: { expectedVersion: auction.version.toString(), endsAt: newDeadline.toISOString() },
+      };
+      const result = await app.inject(extend);
+      expect(result.statusCode).toBe(200);
+      expect((await app.inject(extend)).json()).toEqual(result.json());
+      await context.manager.finishAuctionsAtDeadline(new Date(newDeadline.getTime() - 1000));
+      expect(await context.queries.getAuctionSnapshot(auctionId)).toMatchObject({ auction: { status: 'RUNNING', endsAt: newDeadline.toISOString() }, lots: [{ status: 'OPEN', currentPriceCents: '15000', endsAt: newDeadline.toISOString() }] });
+      await context.manager.finishAuctionsAtDeadline(newDeadline);
+      expect(await context.queries.getAuctionSnapshot(auctionId)).toMatchObject({ auction: { status: 'FINISHED' }, lots: [{ status: 'SOLD', winningAmountCents: '15000' }] });
+    } finally {
+      context.realtime.close();
+      await app.close();
+      await context.rabbit.close();
+      await context.redis.close();
+      await context.database.close();
+    }
+  });
+
+  it.each(['LIVE', 'TIMED'] as const)('reopens a sold %s lot for new bids and keeps the previous round in the ledger', async (mode) => {
+    const { app, context } = await createApp();
+    const key = `integration-reopen-${randomUUID()}`;
+    const userId = `participant-${mode.toLowerCase()}-reopen`;
+    try {
+      const sandbox = await context.sandbox.create({ participantId: userId, lotCount: 1, idempotencyKey: key }, key);
+      const auctionId = String(sandbox.auctionId);
+      await context.database.prisma.auctionExecution.update({ where: { id: auctionId }, data: { mode } });
+      const lot = await context.database.prisma.auctionLotExecution.findFirstOrThrow({ where: { auctionId } });
+      const bid = {
+        method: 'POST' as const, url: `/v1/lots/${lot.id}/bids`,
+        headers: { 'x-user-id': userId, 'idempotency-key': `${key}-bid` },
+        payload: { amountCents: '20000' },
+      };
+      const firstBid = await app.inject({ ...bid, method: 'PUT', url: `/v1/lots/${lot.id}/proxy-bid`, headers: { ...bid.headers, 'idempotency-key': `${key}-proxy` }, payload: { amountCents: '50000' } });
+      expect(firstBid.json()).toMatchObject({ status: 'ACCEPTED', proxyMaxBidCents: '50000' });
+      const pendingUserId = `not-yet-approved-${mode.toLowerCase()}`;
+      await context.database.prisma.auctionRegistration.create({ data: { auctionId, userId: pendingUserId, status: 'PENDING', termsVersion: 'sandbox-v1' } });
+      const pending = await app.inject({ ...bid, headers: { 'x-user-id': pendingUserId, 'idempotency-key': `${key}-pending` } });
+      expect(pending.json().status).toBe('PENDING_ELIGIBILITY');
+      const sold = await context.bidding.closeLot(lot.id, key);
+      expect(sold.status).toBe('SOLD');
+      if (mode === 'TIMED') {
+        await context.database.prisma.auctionLotExecution.update({ where: { id: lot.id }, data: { endsAt: new Date(Date.now() - 1000) } });
+      }
+
+      const reopen = {
+        method: 'POST' as const, url: `/v1/manager/lots/${lot.id}/reopen`,
+        headers: { 'x-user-id': `manager-${mode.toLowerCase()}`, 'x-actor-role': 'manager', 'idempotency-key': `${key}-reopen` },
+        payload: { expectedVersion: String(sold.version) },
+      };
+      expect((await app.inject({ ...reopen, headers: { ...reopen.headers, 'x-actor-role': 'participant' } })).statusCode).toBe(403);
+      expect((await app.inject({ ...reopen, payload: { expectedVersion: firstBid.json().version } })).json().error.code).toBe('VERSION_CONFLICT');
+      const returned = await app.inject(reopen);
+      expect(returned.statusCode).toBe(200);
+      expect(returned.json()).toMatchObject({ status: 'OPEN', currentPriceCents: null, nextBidCents: '10000', closedAt: null, winnerName: null });
+      expect(Date.parse(returned.json().endsAt)).toBeGreaterThan(Date.now());
+      expect(await context.database.prisma.proxyBid.count({ where: { lotId: lot.id, active: true } })).toBe(0);
+      expect(await context.database.prisma.bidRequest.findUniqueOrThrow({ where: { id: pending.json().bidRequestId } })).toMatchObject({ status: 'REJECTED', errorCode: 'BID_ROUND_CANCELLED' });
+      const publicHistory = await context.bidding.listEffectiveBids(lot.id);
+      const managerHistory = await context.bidding.listManagerEffectiveBids(lot.id);
+      expect(publicHistory.items).toHaveLength(0);
+      expect(managerHistory.items).toEqual([expect.objectContaining({ status: 'VOIDED' })]);
+
+      const nextBid = await app.inject(bid);
+      expect(nextBid.json()).toMatchObject({ status: 'ACCEPTED', currentPriceCents: '20000' });
+      const resold = await context.bidding.closeLot(lot.id, key);
+      expect(resold).toMatchObject({ status: 'SOLD', winningAmountCents: '20000' });
+      expect(resold.awardId).not.toBe(sold.awardId);
+      await context.manager.auctionCommand(auctionId, 'finish', reopen.headers['x-user-id'], `${key}-finish`, undefined, key);
+      const afterFinish = await app.inject({ ...reopen, headers: { ...reopen.headers, 'idempotency-key': `${key}-closed` }, payload: { expectedVersion: String(resold.version) } });
+      expect(afterFinish.json().error.code).toBe('LOT_REOPEN_AUCTION_CLOSED');
     } finally {
       context.realtime.close();
       await app.close();

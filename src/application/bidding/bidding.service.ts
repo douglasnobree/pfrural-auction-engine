@@ -182,6 +182,7 @@ export class BiddingService {
         where: { lotId_userId_idempotencyKey: { lotId: lot.id, userId: input.userId, idempotencyKey: input.idempotencyKey } },
       });
       if (previous) {
+        if (previous.status === 'CANCELLED') throw new DomainError('SHOPPING_PURCHASE_CANCELLED', 'This purchase was cancelled', 409);
         if (previous.amountCents !== null && previous.amountCents !== fixedPriceCents) throw new DomainError('IDEMPOTENCY_KEY_REUSED', 'Idempotency-Key was already used with another amount', 409);
         const result = asJson<ShoppingReservationResult>(previous.result);
         if (result) return result;
@@ -220,7 +221,7 @@ export class BiddingService {
       const expiresAt = lot.auction.endsAt;
       if (!expiresAt) throw new DomainError('SHOPPING_END_REQUIRED', 'This market listing has no configured end date', 422);
       const award = await client.winnerAward.create({
-        data: { lotId: lot.id, winnerUserId: input.userId, displayName: winnerName, winningAmountCents: fixedPriceCents },
+        data: { lotId: lot.id, activeLotId: lot.id, winnerUserId: input.userId, displayName: winnerName, winningAmountCents: fixedPriceCents },
       });
       const settlement = await client.settlement.create({
         data: { winnerAwardId: award.id, amountCents: fixedPriceCents, currency: lot.auction.currency },
@@ -299,7 +300,7 @@ export class BiddingService {
 
   async listShoppingSales(auctionId: string): Promise<{ items: Array<Record<string, unknown>> }> {
     const awards = await this.database.prisma.winnerAward.findMany({
-      where: { lot: { auctionId, auction: { mode: 'SHOPPING' } } },
+      where: { activeLot: { auctionId, auction: { mode: 'SHOPPING' } } },
       include: { lot: { select: { id: true, externalLotId: true, lotNumber: true, title: true, auction: { select: { currency: true } } } } },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     });
@@ -401,7 +402,7 @@ export class BiddingService {
         const savedResult = asJson<BidCommandResult>(saved.result);
         if (savedResult) return savedResult;
       }
-      await client.$queryRaw`SELECT id FROM bid_request WHERE id = ${bidRequestId}::uuid FOR UPDATE`;
+      await this.lockLotForBidRequest(client, bidRequestId);
       const request = await client.bidRequest.findUnique({ where: { id: bidRequestId } });
       if (!request) throw new DomainError('BID_REQUEST_NOT_FOUND', 'Bid request not found', 404);
       if (request.status === 'ACCEPTED') {
@@ -432,7 +433,7 @@ export class BiddingService {
         const savedResult = asJson<BidCommandResult>(saved.result);
         if (savedResult) return savedResult;
       }
-      await client.$queryRaw`SELECT id FROM bid_request WHERE id = ${bidRequestId}::uuid FOR UPDATE`;
+      await this.lockLotForBidRequest(client, bidRequestId);
       const request = await client.bidRequest.findUnique({ where: { id: bidRequestId } });
       if (!request) throw new DomainError('BID_REQUEST_NOT_FOUND', 'Bid request not found', 404);
       if (request.status === 'REJECTED') {
@@ -457,62 +458,228 @@ export class BiddingService {
   }
 
   async closeLot(lotId: string, correlationId: string, actorId?: string, expectedVersion?: bigint): Promise<Record<string, unknown>> {
+    return this.database.transaction((client) => this.closeLotInTransaction(client, lotId, correlationId, actorId, expectedVersion));
+  }
+
+  async closeLotInTransaction(client: PrismaTransaction, lotId: string, correlationId: string, actorId?: string, expectedVersion?: bigint): Promise<Record<string, unknown>> {
+    const lot = await this.lockLot(client, lotId);
+    if (lot.status === 'SOLD' || lot.status === 'UNSOLD') return this.loadClosedResult(client, lot);
+    if (!['OPEN', 'PAUSED', 'CLOSING'].includes(lot.status)) throw new DomainError('LOT_NOT_CLOSABLE', 'Lot is not open for closing', 409);
+    if (expectedVersion !== undefined && expectedVersion !== lot.version) throw new DomainError('VERSION_CONFLICT', 'Lot version is stale', 409, { currentVersion: lot.version.toString() });
+    const nextSequence = lot.lotSequence + 1n;
+    const winner = lot.currentBidderId && lot.currentPriceCents ? lot.currentBidderId : null;
+    const reserveMet = lot.reservePriceCents === null || (lot.currentPriceCents !== null && lot.currentPriceCents >= lot.reservePriceCents);
+    const sold = winner !== null && reserveMet;
+    const status = sold ? 'SOLD' : 'UNSOLD';
+    let awardId: string | null = null;
+    let settlementId: string | null = null;
+    let winnerName: string | null = null;
+    if (sold && lot.currentPriceCents !== null) {
+      const latest = await client.effectiveBid.findFirst({ where: { lotId: lot.id, voidedAt: null }, orderBy: { lotSequence: 'desc' }, include: { bidIntent: { select: { displayName: true } } } });
+      const winnerIntent = winner
+        ? await client.bidIntent.findFirst({ where: { lotId: lot.id, userId: winner, bidRequest: { is: { status: 'ACCEPTED' } } }, orderBy: { intentSequence: 'desc' }, select: { displayName: true } })
+        : null;
+      winnerName = winner
+        ? readableParticipantName(winnerIntent?.displayName)
+          ?? (latest?.userId === winner ? readableParticipantName(latest.bidIntent.displayName) : null)
+          ?? readableParticipantName(lot.currentBidderAlias)
+        : null;
+      const award = await client.winnerAward.upsert({
+        where: { activeLotId: lot.id },
+        create: { lotId: lot.id, activeLotId: lot.id, winnerUserId: winner, displayName: winnerName, winningAmountCents: lot.currentPriceCents, sourceEffectiveBidId: latest?.id },
+        update: {},
+      });
+      awardId = award.id;
+      const settlement = await client.settlement.upsert({ where: { winnerAwardId: award.id }, create: { winnerAwardId: award.id, amountCents: lot.currentPriceCents, currency: lot.auction.currency }, update: {} });
+      settlementId = settlement.id;
+    }
+    const newVersion = lot.version + 1n;
+    await client.auctionLotExecution.update({ where: { id: lot.id }, data: { status, lotSequence: nextSequence, version: newVersion } });
+    const payload = {
+      lotId: lot.id, externalLotId: lot.externalLotId, status, lotSequence: nextSequence.toString(), version: newVersion.toString(),
+      currentPriceCents: lot.currentPriceCents?.toString() ?? null, currentBidderAlias: winner ? participantAlias(lot.auctionId, winner, winnerName) : null,
+      currentBidderName: winnerName,
+      winnerName: sold && winner ? winnerName : null,
+      winningAmountCents: sold ? lot.currentPriceCents?.toString() ?? null : null,
+      closedAt: new Date().toISOString(),
+      winnerDeclared: sold, awardId, settlementId, serverTime: new Date().toISOString(),
+    };
+    await appendDomainEvent(client, {
+      eventType: sold ? 'lot.sold' : 'lot.unsold', routingKey: sold ? 'lot.sold' : 'lot.unsold', aggregateType: 'auction_lot_execution', aggregateId: lot.id,
+      auctionId: lot.auctionId, lotId: lot.id, aggregateVersion: newVersion, lotSequence: nextSequence, correlationId, actorId, payload,
+    });
+    if (sold && awardId) await appendDomainEvent(client, {
+      eventType: 'winner.declared', routingKey: 'winner.declared', aggregateType: 'winner_award', aggregateId: awardId,
+      auctionId: lot.auctionId, lotId: lot.id, correlationId, actorId, payload: { lotId: lot.id, externalLotId: lot.externalLotId, awardId, settlementId, winnerName, winningAmountCents: lot.currentPriceCents?.toString() ?? null }, writeEventLog: false,
+    });
+    if (sold && winner && lot.currentPriceCents !== null) await this.appendParticipantNotification(client, lot, {
+      type: 'LOT_WON', participantId: winner, winningAmountCents: lot.currentPriceCents,
+      occurredAt: new Date(), correlationId, causationId: awardId ?? `lot-close:${lot.id}`, actorId,
+    });
+    return payload;
+  }
+
+  async reopenSoldLot(lotId: string, actorId: string, idempotencyKey: string, expectedVersion: bigint | undefined, correlationId: string, newDeadline?: Date, reason?: string): Promise<Record<string, unknown>> {
     return this.database.transaction(async (client) => {
       const lot = await this.lockLot(client, lotId);
-      if (lot.status === 'SOLD' || lot.status === 'UNSOLD') return this.loadClosedResult(client, lot);
-      if (!['OPEN', 'PAUSED', 'CLOSING'].includes(lot.status)) throw new DomainError('LOT_NOT_CLOSABLE', 'Lot is not open for closing', 409);
-      if (expectedVersion !== undefined && expectedVersion !== lot.version) throw new DomainError('VERSION_CONFLICT', 'Lot version is stale', 409, { currentVersion: lot.version.toString() });
-      const nextSequence = lot.lotSequence + 1n;
-      const winner = lot.currentBidderId && lot.currentPriceCents ? lot.currentBidderId : null;
-      const reserveMet = lot.reservePriceCents === null || (lot.currentPriceCents !== null && lot.currentPriceCents >= lot.reservePriceCents);
-      const sold = winner !== null && reserveMet;
-      const status = sold ? 'SOLD' : 'UNSOLD';
-      let awardId: string | null = null;
-      let settlementId: string | null = null;
-      let winnerName: string | null = null;
-      if (sold && lot.currentPriceCents !== null) {
-        const latest = await client.effectiveBid.findFirst({ where: { lotId: lot.id, voidedAt: null }, orderBy: { lotSequence: 'desc' }, include: { bidIntent: { select: { displayName: true } } } });
-        const winnerIntent = winner
-          ? await client.bidIntent.findFirst({ where: { lotId: lot.id, userId: winner, bidRequest: { is: { status: 'ACCEPTED' } } }, orderBy: { intentSequence: 'desc' }, select: { displayName: true } })
-          : null;
-        winnerName = winner
-          ? readableParticipantName(winnerIntent?.displayName)
-            ?? (latest?.userId === winner ? readableParticipantName(latest.bidIntent.displayName) : null)
-            ?? readableParticipantName(lot.currentBidderAlias)
-          : null;
-        const award = await client.winnerAward.upsert({
-          where: { lotId: lot.id },
-          create: { lotId: lot.id, winnerUserId: winner, winningAmountCents: lot.currentPriceCents, sourceEffectiveBidId: latest?.id },
-          update: {},
-        });
-        awardId = award.id;
-        const settlement = await client.settlement.upsert({ where: { winnerAwardId: award.id }, create: { winnerAwardId: award.id, amountCents: lot.currentPriceCents, currency: lot.auction.currency }, update: {} });
-        settlementId = settlement.id;
+      const saved = await client.managerAction.findUnique({ where: { actorId_idempotencyKey: { actorId, idempotencyKey } } });
+      if (saved) {
+        if (saved.action !== 'reopen' || saved.targetId !== lotId || !saved.result) {
+          throw new DomainError('IDEMPOTENCY_KEY_REUSED', 'Idempotency-Key was already used for another command', 409);
+        }
+        return saved.result as Record<string, unknown>;
       }
-      const newVersion = lot.version + 1n;
-      await client.auctionLotExecution.update({ where: { id: lot.id }, data: { status, lotSequence: nextSequence, version: newVersion } });
-      const payload = {
-        lotId: lot.id, externalLotId: lot.externalLotId, status, lotSequence: nextSequence.toString(), version: newVersion.toString(),
-        currentPriceCents: lot.currentPriceCents?.toString() ?? null, currentBidderAlias: winner ? participantAlias(lot.auctionId, winner, winnerName) : null,
-        currentBidderName: winnerName,
-        winnerName: sold && winner ? winnerName : null,
-        winningAmountCents: sold ? lot.currentPriceCents?.toString() ?? null : null,
-        closedAt: new Date().toISOString(),
-        winnerDeclared: sold, awardId, settlementId, serverTime: new Date().toISOString(),
+      if (expectedVersion === undefined || expectedVersion !== lot.version) {
+        throw new DomainError('VERSION_CONFLICT', 'Lot version is stale', 409, { currentVersion: lot.version.toString() });
+      }
+      const terminalResult = lot.status === 'SOLD' || lot.status === 'UNSOLD';
+      if (!terminalResult && !(newDeadline && ['OPEN', 'PAUSED', 'QUEUED'].includes(lot.status))) {
+        throw new DomainError('LOT_NOT_RETURNABLE', 'This lot cannot be returned', 409);
+      }
+
+      await client.$queryRaw`SELECT id FROM auction_execution WHERE id = ${lot.auctionId}::uuid FOR UPDATE`;
+      const auction = await client.auctionExecution.findUniqueOrThrow({ where: { id: lot.auctionId } });
+      const now = new Date();
+      const isMarket = auction.mode === 'SHOPPING';
+      const auctionClosed = new DomainError('LOT_REOPEN_AUCTION_CLOSED', 'The auction is no longer open for this lot', 409);
+      if (!['SCHEDULED', 'RUNNING', 'PAUSED', 'FINISHED'].includes(auction.status)) throw auctionClosed;
+      if (!terminalResult && auction.status !== 'FINISHED' && !(auction.endsAt && auction.endsAt <= now)) throw new DomainError('LOT_NOT_RETURNABLE', 'The lot is already available', 409);
+      if (newDeadline && auction.startsAt && now < auction.startsAt) throw auctionClosed;
+      if (newDeadline && newDeadline <= now) throw new DomainError('INVALID_NEW_DEADLINE', 'Choose a future deadline', 422);
+      if (!newDeadline) {
+        if (auction.mode !== 'TIMED' && auction.endsAt && now >= auction.endsAt) throw auctionClosed;
+        try {
+          if (isMarket) assertShoppingPurchaseWindow({ ...auction, now });
+          else if (auction.status !== 'PAUSED') assertBiddingWindow({ ...auction, auctionStartsAt: auction.startsAt, now });
+        } catch (error) {
+          if (!isDomainError(error)) throw error;
+          throw auctionClosed;
+        }
+      }
+
+      const award = await this.supersedeSale(client, lotId, now);
+      const reopensAuction = Boolean(newDeadline && (auction.status === 'FINISHED' || (auction.endsAt && auction.endsAt <= now)));
+      const extendsMarket = Boolean(isMarket && newDeadline && (!auction.endsAt || newDeadline > auction.endsAt));
+      let updatedAuction: { version: bigint; endsAt: Date | null } | undefined;
+      if (reopensAuction || extendsMarket) {
+        const updated = await client.auctionExecution.update({ where: { id: auction.id }, data: {
+          status: 'RUNNING', endsAt: isMarket || auction.mode === 'LIVE' ? newDeadline : null,
+          ...(reopensAuction ? { currentLotId: lotId } : {}), version: { increment: 1 },
+        } });
+        updatedAuction = updated;
+        await appendDomainEvent(client, {
+          eventType: 'auction.extended', routingKey: 'auction.extended', aggregateType: 'auction_execution', aggregateId: auction.id,
+          auctionId: auction.id, aggregateVersion: updated.version, correlationId, actorId, writeEventLog: false,
+          payload: { externalAuctionId: auction.externalAuctionId, status: updated.status, endsAt: updated.endsAt?.toISOString() ?? null, version: updated.version.toString() },
+        });
+      }
+
+      await client.effectiveBid.updateMany({
+        where: { lotId, voidedAt: null },
+        data: { voidedAt: now, voidedBy: actorId, voidReason: reason ?? 'Lote retornado' },
+      });
+      await client.proxyBid.updateMany({ where: { lotId, active: true }, data: { active: false } });
+      let endsAt = isMarket ? null : newDeadline ?? lot.endsAt;
+      if (!isMarket && (endsAt ? endsAt <= now : auction.mode === 'TIMED')) {
+        endsAt = new Date(now.getTime() + 30 * 60 * 1000);
+      }
+      if (!newDeadline && endsAt && auction.endsAt && endsAt > auction.endsAt) endsAt = auction.endsAt;
+      const reopened = await client.auctionLotExecution.update({
+        where: { id: lotId },
+        data: {
+          status: 'OPEN', currentPriceCents: null, currentBidderId: null, currentBidderAlias: null,
+          nextIncrementIsSecondary: false, extensionCount: 0, startsAt: now, endsAt,
+          availableQuantity: lot.quantity, version: { increment: 1 }, lotSequence: { increment: 1 },
+        },
+        include: { auction: true },
+      });
+      const pending = await client.bidRequest.findMany({ where: { lotId, status: { in: ['PENDING_APPROVAL', 'PENDING_ELIGIBILITY'] } }, select: { id: true, phase: true } });
+      const errorCode = 'BID_ROUND_CANCELLED';
+      for (const request of pending) {
+        const result = this.rejectedResult(request.id, reopened, storedBidPhase(request.phase), errorCode);
+        await client.bidRequest.update({ where: { id: request.id }, data: { status: 'REJECTED', errorCode, result: result as unknown as Prisma.InputJsonValue, completedAt: now } });
+      }
+
+      const response = {
+        lotId, externalLotId: lot.externalLotId, status: reopened.status,
+        version: reopened.version.toString(), lotSequence: reopened.lotSequence.toString(),
+        currentPriceCents: null, currentBidderAlias: null, currentBidderName: null,
+        winnerName: null, winningAmountCents: null, closedAt: null,
+        currentIncrementCents: this.currentIncrementCents(reopened), nextBidCents: this.nextBidCents(reopened),
+        availableQuantity: reopened.availableQuantity,
+        startsAt: now.toISOString(), endsAt: endsAt?.toISOString() ?? null, serverTime: now.toISOString(),
+        ...(updatedAuction ? { auctionStatus: 'RUNNING', auctionEndsAt: updatedAuction.endsAt?.toISOString() ?? null, auctionVersion: updatedAuction.version.toString() } : {}),
       };
+      await client.managerAction.create({ data: {
+        actorId, action: 'reopen', targetType: 'lot', targetId: lotId, idempotencyKey, expectedVersion,
+        payload: { awardId: award?.id ?? null, reason: reason ?? null, endsAt: newDeadline?.toISOString() ?? null },
+        result: response,
+      } });
       await appendDomainEvent(client, {
-        eventType: sold ? 'lot.sold' : 'lot.unsold', routingKey: sold ? 'lot.sold' : 'lot.unsold', aggregateType: 'auction_lot_execution', aggregateId: lot.id,
-        auctionId: lot.auctionId, lotId: lot.id, aggregateVersion: newVersion, lotSequence: nextSequence, correlationId, actorId, payload,
+        eventType: 'lot.reopened', routingKey: 'lot.reopened', aggregateType: 'auction_lot_execution', aggregateId: lotId,
+        auctionId: lot.auctionId, lotId, aggregateVersion: reopened.version, lotSequence: reopened.lotSequence,
+        correlationId, actorId, payload: response,
       });
-      if (sold && awardId) await appendDomainEvent(client, {
-        eventType: 'winner.declared', routingKey: 'winner.declared', aggregateType: 'winner_award', aggregateId: awardId,
-        auctionId: lot.auctionId, lotId: lot.id, correlationId, actorId, payload: { lotId: lot.id, externalLotId: lot.externalLotId, awardId, settlementId, winnerName, winningAmountCents: lot.currentPriceCents?.toString() ?? null }, writeEventLog: false,
+      return response;
+    });
+  }
+
+  private async supersedeSale(client: PrismaTransaction, lotId: string, now: Date) {
+    const award = await client.winnerAward.findUnique({ where: { activeLotId: lotId } });
+    if (award) {
+      await client.winnerAward.update({ where: { id: award.id }, data: { activeLotId: null, supersededAt: now } });
+      await client.settlement.updateMany({ where: { winnerAwardId: award.id, status: 'PENDING', externalOrderId: null }, data: { status: 'CANCELLED' } });
+    }
+    await client.shoppingReservation.updateMany({ where: { lotId, status: { in: ['RESERVED', 'COMPLETED'] } }, data: { status: 'CANCELLED' } });
+    return award;
+  }
+
+  async replaceSale(lotId: string, actorId: string, key: string, correlationId: string, input: { participantId: string; displayName: string; amountCents: string; reason: string; expectedVersion: string }): Promise<Record<string, unknown>> {
+    const amount = parseCents(input.amountCents);
+    const reason = input.reason.trim();
+    if (amount <= 0n || reason.length < 3) throw new DomainError('INVALID_SALE_ADJUSTMENT', 'A positive amount and a reason are required', 422);
+    return this.database.transaction(async (client) => {
+      const lot = await this.lockLot(client, lotId);
+      const saved = await client.managerAction.findUnique({ where: { actorId_idempotencyKey: { actorId, idempotencyKey: key } } });
+      if (saved) {
+        if (saved.action !== 'replace-sale' || saved.targetId !== lotId || !saved.result) throw new DomainError('IDEMPOTENCY_KEY_REUSED', 'Idempotency-Key was already used for another command', 409);
+        return saved.result as Record<string, unknown>;
+      }
+      if (BigInt(input.expectedVersion) !== lot.version) throw new DomainError('VERSION_CONFLICT', 'Lot version is stale', 409);
+      if (lot.status !== 'SOLD' && lot.status !== 'UNSOLD' && !(['OPEN', 'PAUSED', 'QUEUED'].includes(lot.status) && (
+        lot.auction.status === 'FINISHED' || (lot.auction.mode !== 'TIMED' && lot.auction.endsAt && lot.auction.endsAt <= new Date())
+      ))) {
+        throw new DomainError('LOT_NOT_RETURNABLE', 'This lot has no closed result to adjust', 409);
+      }
+      const now = new Date();
+      const previous = await this.supersedeSale(client, lotId, now);
+      const award = await client.winnerAward.create({ data: {
+        lotId, activeLotId: lotId, winnerUserId: input.participantId, displayName: input.displayName, winningAmountCents: amount,
+      } });
+      const settlement = await client.settlement.create({ data: { winnerAwardId: award.id, amountCents: amount, currency: lot.auction.currency } });
+      const isMarket = lot.auction.mode === 'SHOPPING';
+      const version = lot.version + 1n;
+      const lotSequence = lot.lotSequence + 1n;
+      const alias = participantAlias(lot.auctionId, input.participantId, input.displayName);
+      await client.auctionLotExecution.update({ where: { id: lotId }, data: {
+        status: 'SOLD', currentPriceCents: isMarket ? null : amount, currentBidderId: isMarket ? null : input.participantId,
+        currentBidderAlias: isMarket ? null : alias, availableQuantity: 0, version, lotSequence,
+      } });
+      const result = {
+        lotId, externalLotId: lot.externalLotId, status: 'SOLD', version: version.toString(), lotSequence: lotSequence.toString(),
+        currentPriceCents: isMarket ? null : amount.toString(), currentBidderAlias: isMarket ? null : alias,
+        currentBidderName: isMarket ? null : input.displayName, winnerName: input.displayName, winningAmountCents: amount.toString(),
+        availableQuantity: 0, closedAt: now.toISOString(), serverTime: now.toISOString(),
+      };
+      await client.managerAction.create({ data: {
+        actorId, action: 'replace-sale', targetType: 'lot', targetId: lotId, idempotencyKey: key, expectedVersion: lot.version,
+        payload: { reason, previousAwardId: previous?.id ?? null, awardId: award.id, settlementId: settlement.id }, result,
+      } });
+      await appendDomainEvent(client, {
+        eventType: 'lot.sale_adjusted', routingKey: 'lot.sale_adjusted', aggregateType: 'auction_lot_execution', aggregateId: lotId,
+        auctionId: lot.auctionId, lotId, aggregateVersion: version, lotSequence, correlationId, actorId, payload: result,
       });
-      if (sold && winner && lot.currentPriceCents !== null) await this.appendParticipantNotification(client, lot, {
-        type: 'LOT_WON', participantId: winner, winningAmountCents: lot.currentPriceCents,
-        occurredAt: new Date(), correlationId, causationId: awardId ?? `lot-close:${lot.id}`, actorId,
-      });
-      return payload;
+      return result;
     });
   }
 
@@ -675,7 +842,7 @@ export class BiddingService {
     const lot = await this.lockLot(client, initial.lotId);
     if (expectedVersion !== undefined && expectedVersion !== lot.version) throw new DomainError('VERSION_CONFLICT', 'Lot version is stale', 409, { currentVersion: lot.version.toString() });
     if (!['OPEN', 'PAUSED', 'CLOSING'].includes(lot.status)) throw new DomainError('BID_MANAGEMENT_CLOSED', 'Bids cannot be managed after the lot is closed', 409);
-    const award = await client.winnerAward.findUnique({ where: { lotId: lot.id }, select: { id: true } });
+    const award = await client.winnerAward.findUnique({ where: { activeLotId: lot.id }, select: { id: true } });
     if (award) throw new DomainError('BID_MANAGEMENT_CLOSED', 'Bids cannot be managed after a winner is declared', 409);
     const bid = await client.effectiveBid.findUnique({ where: { id: bidId }, include: { bidIntent: true } });
     if (!bid) throw new DomainError('BID_NOT_FOUND', 'Bid not found', 404);
@@ -713,7 +880,7 @@ export class BiddingService {
 
   private async activatePendingBid(bidRequestId: string, userId: string, actorId: string, correlationId: string): Promise<'ACCEPTED' | 'REJECTED' | 'SKIPPED'> {
     return this.database.transaction(async (client) => {
-      await client.$queryRaw`SELECT id FROM bid_request WHERE id = ${bidRequestId}::uuid FOR UPDATE`;
+      await this.lockLotForBidRequest(client, bidRequestId);
       const request = await client.bidRequest.findUnique({ where: { id: bidRequestId } });
       if (!request || request.status !== 'PENDING_ELIGIBILITY' || request.userId !== userId) return 'SKIPPED';
       const lot = await this.lockLot(client, request.lotId);
@@ -884,6 +1051,14 @@ export class BiddingService {
     return lot;
   }
 
+  private async lockLotForBidRequest(client: PrismaTransaction, bidRequestId: string): Promise<void> {
+    await client.$queryRaw`
+      SELECT lot.id FROM auction_lot_execution lot
+      JOIN bid_request request ON request.lot_id = lot.id
+      WHERE request.id = ${bidRequestId}::uuid FOR UPDATE OF lot
+    `;
+  }
+
   private async nextIntentSequence(client: PrismaTransaction, lotId: string): Promise<bigint> {
     // Callers lock the lot row first; the max also recovers past partial intent writes.
     const latest = await client.bidIntent.findFirst({
@@ -909,6 +1084,7 @@ export class BiddingService {
     if (lot.status !== 'OPEN') throw new DomainError('LOT_NOT_OPEN', 'Lot is not open for bids', 409);
     if (input.expectedVersion !== undefined && input.expectedVersion !== lot.version) throw new DomainError('VERSION_CONFLICT', 'Lot version is stale', 409, { currentVersion: lot.version.toString() });
     const now = Date.now();
+    if (lot.auction.mode === 'LIVE' && lot.auction.endsAt && now >= lot.auction.endsAt.getTime()) throw new DomainError('LOT_ENDED', 'This auction has ended', 409);
     if (!preBidWindow && lot.auction.mode !== 'LIVE' && lot.startsAt && now < lot.startsAt.getTime()) throw new DomainError('LOT_NOT_STARTED', 'Lot has not started', 409);
     if (lot.endsAt && now >= lot.endsAt.getTime()) throw new DomainError('LOT_ENDED', 'Lot has ended', 409);
     if (!allowUnapprovedRegistration) {
@@ -1120,7 +1296,7 @@ export class BiddingService {
   }
 
   private async loadClosedResult(client: PrismaTransaction, lot: LockedLot): Promise<Record<string, unknown>> {
-    const award = await client.winnerAward.findUnique({ where: { lotId: lot.id }, include: { settlement: true } });
+    const award = await client.winnerAward.findUnique({ where: { activeLotId: lot.id }, include: { settlement: true } });
     return { lotId: lot.id, status: lot.status, lotSequence: lot.lotSequence.toString(), version: lot.version.toString(), currentPriceCents: lot.currentPriceCents?.toString() ?? null, currentBidderAlias: lot.currentBidderAlias, awardId: award?.id ?? null, settlementId: award?.settlement?.id ?? null };
   }
 }

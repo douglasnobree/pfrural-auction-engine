@@ -15,11 +15,12 @@ export interface PublishExecutionInput {
   preBidEndsAt?: string | null;
   startsAt?: string | null;
   endsAt?: string | null;
+  reconcileOnly?: boolean;
   lots: Array<{
     externalLotId: string;
     lotNumber: number;
     title: string;
-    status?: 'QUEUED' | 'OPEN' | 'PAUSED';
+    status?: 'QUEUED' | 'OPEN' | 'PAUSED' | 'SOLD' | 'UNSOLD';
     startingBidCents?: string;
     incrementCents?: string;
     secondaryIncrementCents?: string | null;
@@ -89,6 +90,13 @@ export class ExecutionPublishService {
     const endsAt = isShopping && input.endsAt ? new Date(input.endsAt) : null;
     return this.database.transaction(async (client) => {
       let auction = await client.auctionExecution.findUnique({ where: { externalAuctionId: input.externalAuctionId } });
+      if (auction && input.reconcileOnly) return { auctionId: auction.id, externalAuctionId: auction.externalAuctionId, mode: auction.mode, status: auction.status };
+      if (auction) {
+        await client.$queryRaw`SELECT id FROM auction_lot_execution WHERE auction_id = ${auction.id}::uuid ORDER BY id FOR UPDATE`;
+        await client.$queryRaw`SELECT id FROM auction_execution WHERE id = ${auction.id}::uuid FOR UPDATE`;
+        auction = await client.auctionExecution.findUniqueOrThrow({ where: { id: auction.id } });
+      }
+      const startsChanged = auction?.startsAt?.getTime() !== startsAt?.getTime();
       let created = false;
       if (!auction) {
         auction = await client.auctionExecution.create({ data: {
@@ -107,12 +115,18 @@ export class ExecutionPublishService {
           preBidStartsAt,
           preBidEndsAt,
           startsAt,
-          endsAt,
+          ...(isShopping ? { endsAt } : {}),
+          version: { increment: 1 },
         } });
       }
+      const existingLots = created ? [] : await client.auctionLotExecution.findMany({ where: { auctionId: auction.id }, select: { externalLotId: true, status: true } });
+      const existingStatus = new Map(existingLots.map((lot) => [lot.externalLotId, lot.status]));
       const lots: Array<{ id: string; externalLotId: string; status: string }> = [];
       for (const [index, inputLot] of input.lots.entries()) {
         const desiredStatus = (inputLot.status ?? (input.mode === 'LIVE' && index > 0 ? 'PAUSED' : 'OPEN')) as PrismaLotStatus;
+        const terminal = desiredStatus === 'SOLD' || desiredStatus === 'UNSOLD';
+        if (terminal && !existingStatus.has(inputLot.externalLotId)) continue;
+        const canChangeSchedule = ['QUEUED', 'OPEN', 'PAUSED'].includes(existingStatus.get(inputLot.externalLotId) ?? '');
         let lot = await client.auctionLotExecution.upsert({
           where: { auctionId_externalLotId: { auctionId: auction.id, externalLotId: inputLot.externalLotId } },
           create: {
@@ -123,6 +137,7 @@ export class ExecutionPublishService {
           update: {
             title: inputLot.title,
             lotNumber: inputLot.lotNumber,
+            version: { increment: 1 },
             ...(inputLot.startingBidCents !== undefined
               ? { startingBidCents: BigInt(inputLot.startingBidCents) }
               : {}),
@@ -147,11 +162,12 @@ export class ExecutionPublishService {
                   }
                 : {}
               : { fixedPriceCents: null }),
-            startsAt: inputLot.startsAt ? new Date(inputLot.startsAt) : null,
-            endsAt: isShopping ? null : inputLot.endsAt ? new Date(inputLot.endsAt) : null,
+            ...(canChangeSchedule && startsChanged ? { startsAt: inputLot.startsAt ? new Date(inputLot.startsAt) : null } : {}),
+            ...(canChangeSchedule && isShopping ? { endsAt: null } : {}),
+            ...(canChangeSchedule && !isShopping && inputLot.endsAt ? { endsAt: new Date(inputLot.endsAt) } : {}),
           },
         });
-        if (auction.status === 'SCHEDULED' && ['QUEUED', 'OPEN', 'PAUSED'].includes(lot.status) && lot.status !== desiredStatus) {
+        if (!terminal && auction.status === 'SCHEDULED' && ['QUEUED', 'OPEN', 'PAUSED'].includes(lot.status) && lot.status !== desiredStatus) {
           lot = await client.auctionLotExecution.update({ where: { id: lot.id }, data: { status: desiredStatus, version: { increment: 1 } } });
         }
         lots.push({ id: lot.id, externalLotId: lot.externalLotId, status: lot.status });

@@ -12,17 +12,22 @@ import { assertStreamPlayback } from '../../domain/stream.js';
 export class ManagerService {
   constructor(private readonly database: Database, private readonly bidding: BiddingService) {}
 
-  async auctionCommand(auctionId: string, action: 'start' | 'pause' | 'resume' | 'finish', actorId: string, idempotencyKey: string, expectedVersion: bigint | undefined, correlationId: string): Promise<Record<string, unknown>> {
+  async auctionCommand(auctionId: string, action: 'start' | 'pause' | 'resume' | 'finish', actorId: string, idempotencyKey: string, expectedVersion: bigint | undefined, correlationId: string, deadlineCutoff?: Date): Promise<Record<string, unknown>> {
     const target: Record<typeof action, AuctionStatus> = { start: 'RUNNING', pause: 'PAUSED', resume: 'RUNNING', finish: 'FINISHED' };
-    if (action === 'finish') await this.closePreBidLots(auctionId, actorId, correlationId);
     const response = await this.database.transaction(async (client) => {
       const saved = await this.findAction(client, actorId, idempotencyKey);
       if (saved) return saved;
+      if (action === 'finish') await client.$queryRaw`SELECT id FROM auction_lot_execution WHERE auction_id = ${auctionId}::uuid ORDER BY id FOR UPDATE`;
       await client.$queryRaw`SELECT id FROM auction_execution WHERE id = ${auctionId}::uuid FOR UPDATE`;
       const auction = await client.auctionExecution.findUnique({ where: { id: auctionId } });
       if (!auction) throw new DomainError('AUCTION_NOT_FOUND', 'Auction not found', 404);
       if (expectedVersion !== undefined && expectedVersion !== auction.version) throw new DomainError('VERSION_CONFLICT', 'Auction version is stale', 409, { currentVersion: auction.version.toString() });
       assertAuctionTransition(auction.status, target[action], auction.mode);
+      if (deadlineCutoff && (!auction.endsAt || auction.endsAt > deadlineCutoff)) throw new DomainError('VERSION_CONFLICT', 'Auction deadline changed', 409);
+      if (action === 'finish' && (auction.mode !== 'LIVE' || deadlineCutoff)) {
+        const lots = await client.auctionLotExecution.findMany({ where: { auctionId, status: { in: ['OPEN', 'PAUSED', 'CLOSING'] } }, select: { id: true } });
+        for (const lot of lots) await this.bidding.closeLotInTransaction(client, lot.id, correlationId, actorId);
+      }
       const version = auction.version + 1n;
       await client.auctionExecution.update({ where: { id: auctionId }, data: { status: target[action], version } });
       const response = { auctionId, externalAuctionId: auction.externalAuctionId, status: target[action], version: version.toString(), serverTime: new Date().toISOString() };
@@ -30,7 +35,7 @@ export class ManagerService {
       const eventName = action === 'start' ? 'started' : action === 'finish' ? 'closed' : action === 'resume' ? 'resumed' : 'paused';
       await appendDomainEvent(client, { eventType: `auction.${eventName}`, routingKey: `auction.${eventName}`, aggregateType: 'auction_execution', aggregateId: auctionId, auctionId, aggregateVersion: version, correlationId, actorId, payload: response, writeEventLog: false });
       return response;
-    });
+    }, action === 'finish' ? 60000 : undefined);
     if (action === 'start') {
       await this.resumeCurrentLiveLot(auctionId, actorId, correlationId);
     }
@@ -90,6 +95,49 @@ export class ManagerService {
     return { finishedAuctions, pausedLiveLots };
   }
 
+  async extendAuction(auctionId: string, endsAt: Date, actorId: string, key: string, expectedVersion: bigint | undefined, correlationId: string): Promise<Record<string, unknown>> {
+    return this.database.transaction(async (client) => {
+      await client.$queryRaw`SELECT id FROM auction_lot_execution WHERE auction_id = ${auctionId}::uuid ORDER BY id FOR UPDATE`;
+      await client.$queryRaw`SELECT id FROM auction_execution WHERE id = ${auctionId}::uuid FOR UPDATE`;
+      const saved = await client.managerAction.findUnique({ where: { actorId_idempotencyKey: { actorId, idempotencyKey: key } } });
+      if (saved) {
+        if (saved.action !== 'extend' || saved.targetId !== auctionId || !saved.result) throw new DomainError('IDEMPOTENCY_KEY_REUSED', 'Idempotency-Key was already used for another command', 409);
+        return saved.result as Record<string, unknown>;
+      }
+      const auction = await client.auctionExecution.findUnique({ where: { id: auctionId } });
+      if (!auction) throw new DomainError('AUCTION_NOT_FOUND', 'Auction not found', 404);
+      if (expectedVersion !== auction.version) throw new DomainError('VERSION_CONFLICT', 'Auction version is stale', 409);
+      const now = new Date();
+      if (endsAt <= now || (auction.status !== 'FINISHED' && auction.endsAt && endsAt <= auction.endsAt)) {
+        throw new DomainError('INVALID_NEW_DEADLINE', 'Choose a future deadline after the current deadline when the auction is active', 422);
+      }
+      if (!['SCHEDULED', 'RUNNING', 'PAUSED', 'FINISHED'].includes(auction.status) || (auction.startsAt && now < auction.startsAt)) {
+        throw new DomainError('AUCTION_NOT_EXTENDABLE', 'This auction cannot be extended in its current state', 409);
+      }
+      const active = { auctionId, status: { in: ['OPEN', 'PAUSED', 'QUEUED'] as LotStatus[] } };
+      const available = await client.auctionLotExecution.findFirst({ where: active, select: { id: true } });
+      if (!available) throw new DomainError('LOT_REQUIRED_TO_EXTEND', 'Return a lot to reopen this auction', 409);
+      let updatedLots: Array<{ externalLotId: string; status: string; lotSequence: string; endsAt: string }> = [];
+      if (auction.mode !== 'SHOPPING') {
+        const lots = await client.auctionLotExecution.updateManyAndReturn({
+          where: { ...active, ...(auction.status === 'FINISHED' ? {} : { OR: [{ endsAt: null }, { endsAt: { lt: endsAt } }] }) },
+          data: { endsAt, version: { increment: 1 }, lotSequence: { increment: 1 } },
+          select: { externalLotId: true, status: true, lotSequence: true },
+        });
+        updatedLots = lots.map((lot) => ({ externalLotId: lot.externalLotId, status: lot.status, lotSequence: lot.lotSequence.toString(), endsAt: endsAt.toISOString() }));
+      }
+      const status = auction.status === 'PAUSED' ? 'PAUSED' : 'RUNNING';
+      const updated = await client.auctionExecution.update({ where: { id: auctionId }, data: { status, endsAt, version: { increment: 1 } } });
+      const response = { auctionId, externalAuctionId: auction.externalAuctionId, status, endsAt: endsAt.toISOString(), version: updated.version.toString(), lots: updatedLots, serverTime: now.toISOString() };
+      await this.saveAction(client, actorId, 'extend', 'auction', auctionId, key, expectedVersion, response);
+      await appendDomainEvent(client, {
+        eventType: 'auction.extended', routingKey: 'auction.extended', aggregateType: 'auction_execution', aggregateId: auctionId,
+        auctionId, aggregateVersion: updated.version, correlationId, actorId, payload: response, writeEventLog: false,
+      });
+      return response;
+    });
+  }
+
   async finishExpiredTimedAuctions(now = new Date()): Promise<number> {
     const eligible: Prisma.AuctionExecutionWhereInput = {
       mode: 'TIMED',
@@ -128,6 +176,26 @@ export class ManagerService {
     return finished;
   }
 
+  async finishAuctionsAtDeadline(now = new Date()): Promise<void> {
+    const due = await this.database.prisma.auctionExecution.findMany({
+      where: {
+        endsAt: { lte: now }, OR: [
+          { mode: 'LIVE', status: { in: ['RUNNING', 'PAUSED'] } },
+          { mode: 'SHOPPING', status: { in: ['SCHEDULED', 'RUNNING', 'PAUSED'] } },
+        ],
+      },
+      select: { id: true, version: true }, take: 100,
+    });
+    for (const { id, version } of due) {
+      const key = `deadline-finish:${id}:${version}`;
+      try {
+        await this.auctionCommand(id, 'finish', 'system:auction-lifecycle', key, version, key, now);
+      } catch (error) {
+        if (!(error instanceof DomainError) || error.code !== 'VERSION_CONFLICT') throw error;
+      }
+    }
+  }
+
   private async resumeCurrentLiveLot(
     auctionId: string,
     actorId: string,
@@ -153,13 +221,6 @@ export class ManagerService {
       undefined,
       correlationId,
     );
-  }
-
-  private async closePreBidLots(auctionId: string, actorId: string, correlationId: string): Promise<void> {
-    const auction = await this.database.prisma.auctionExecution.findUnique({ where: { id: auctionId }, select: { mode: true, status: true } });
-    if (!auction || auction.mode === 'LIVE' || !['SCHEDULED', 'RUNNING', 'PAUSED'].includes(auction.status)) return;
-    const lots = await this.database.prisma.auctionLotExecution.findMany({ where: { auctionId, status: { in: ['OPEN', 'PAUSED', 'CLOSING'] } }, select: { id: true } });
-    for (const lot of lots) await this.bidding.closeLot(lot.id, correlationId, actorId);
   }
 
   async lotCommand(lotId: string, action: 'open' | 'pause' | 'resume' | 'announce' | 'withdraw', actorId: string, idempotencyKey: string, expectedVersion: bigint | undefined, correlationId: string, onlyIfScheduled = false): Promise<Record<string, unknown>> {

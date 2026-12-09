@@ -156,7 +156,8 @@ model AuctionLotExecution {
   bidIntents            BidIntent[]
   proxyBids             ProxyBid[]
   effectiveBids         EffectiveBid[]
-  winnerAward           WinnerAward?
+  winnerAward           WinnerAward?  @relation("ActiveWinnerAward")
+  winnerAwardHistory    WinnerAward[] @relation("WinnerAwardHistory")
   reservations          ShoppingReservation[]
   outboxEvents          OutboxEvent[]
   eventLogs             AuctionEventLog[]
@@ -274,8 +275,11 @@ model EffectiveBid {
 
 model WinnerAward {
   id                  String       @id @default(uuid()) @db.Uuid
-  lotId               String       @unique @map("lot_id") @db.Uuid
-  lot                 AuctionLotExecution @relation(fields: [lotId], references: [id])
+  lotId               String       @map("lot_id") @db.Uuid
+  lot                 AuctionLotExecution @relation("WinnerAwardHistory", fields: [lotId], references: [id])
+  activeLotId         String?      @unique @map("active_lot_id") @db.Uuid
+  activeLot           AuctionLotExecution? @relation("ActiveWinnerAward", fields: [activeLotId], references: [id], onDelete: SetNull)
+  supersededAt        DateTime?    @map("superseded_at")
   winnerUserId        String       @map("winner_user_id")
   displayName         String?      @map("display_name")
   winningAmountCents  BigInt       @map("winning_amount_cents")
@@ -283,6 +287,7 @@ model WinnerAward {
   sourceEffectiveBid  EffectiveBid? @relation(fields: [sourceEffectiveBidId], references: [id])
   settlement          Settlement?
   createdAt           DateTime     @default(now()) @map("created_at")
+  @@index([lotId])
   @@map("winner_award")
 }
 

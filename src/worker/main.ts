@@ -56,6 +56,7 @@ const runLifecycle = async (): Promise<void> => {
       logEvent('info', 'worker', 'lifecycle.prebid_windows_expired', preBid);
     }
     await closeDueLots();
+    await manager.finishAuctionsAtDeadline();
     const finishedTimedAuctions = await manager.finishExpiredTimedAuctions();
     if (finishedTimedAuctions > 0) {
       logEvent('info', 'worker', 'lifecycle.timed_auctions_finished', { count: finishedTimedAuctions });

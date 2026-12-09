@@ -83,7 +83,7 @@ function normalizePublicEventPayload(payload: Record<string, unknown>): Record<s
 export class AuctionQueryService {
   constructor(private readonly database: Database) {}
 
-  async getAuctionSnapshot(auctionId: string): Promise<Record<string, unknown>> {
+  async getAuctionSnapshot(auctionId: string, includeBuyerIds = false): Promise<Record<string, unknown>> {
     const auction = await this.database.prisma.auctionExecution.findUnique({ where: { id: auctionId }, include: { lots: { orderBy: { lotNumber: 'asc' }, include: { winnerAward: true, bidIntents: { where: { bidRequest: { is: { status: 'ACCEPTED' } } }, select: { userId: true, displayName: true }, orderBy: { intentSequence: 'desc' } }, effectiveBids: { where: { voidedAt: null }, orderBy: { lotSequence: 'desc' }, take: 1, include: { bidIntent: { select: { displayName: true } } } } } } } });
     if (!auction) throw new DomainError('AUCTION_NOT_FOUND', 'Auction not found', 404);
     const stream = await this.database.prisma.streamSession.findFirst({ where: { auctionId }, orderBy: { createdAt: 'desc' } });
@@ -113,6 +113,7 @@ export class AuctionQueryService {
           currentBidderAlias: currentBidderAlias(auction.id, lot, name),
           currentBidderName: name,
           winnerName: winnerName(lot, name),
+          ...(includeBuyerIds ? { winnerParticipantId: lot.winnerAward?.winnerUserId ?? null } : {}),
           id: lot.id, externalId: lot.externalLotId, lotNumber: lot.lotNumber, title: lot.title, status: lot.status,
         startingBidCents: asBigInt(lot.startingBidCents).toString(), incrementCents: asBigInt(lot.incrementCents).toString(), secondaryIncrementCents: lot.secondaryIncrementCents == null ? null : asBigInt(lot.secondaryIncrementCents).toString(),
         currentIncrementCents: activeIncrementCents({ incrementCents: asBigInt(lot.incrementCents), secondaryIncrementCents: lot.secondaryIncrementCents == null ? null : asBigInt(lot.secondaryIncrementCents), nextIncrementIsSecondary: lot.nextIncrementIsSecondary }).toString(),
@@ -122,17 +123,17 @@ export class AuctionQueryService {
         currentPriceCents: centsToJson(lot.currentPriceCents === null ? null : asBigInt(lot.currentPriceCents)),
         nextBidCents: nextBidCents(lot.currentPriceCents === null ? null : asBigInt(lot.currentPriceCents), asBigInt(lot.startingBidCents), { incrementCents: asBigInt(lot.incrementCents), secondaryIncrementCents: lot.secondaryIncrementCents == null ? null : asBigInt(lot.secondaryIncrementCents), nextIncrementIsSecondary: lot.nextIncrementIsSecondary }).toString(),
         winningAmountCents: lot.winnerAward ? lot.winnerAward.winningAmountCents.toString() : null,
-        closedAt: ['SOLD', 'UNSOLD', 'CANCELLED'].includes(lot.status) ? lot.updatedAt.toISOString() : null,
+        closedAt: ['SOLD', 'UNSOLD', 'CANCELLED'].includes(lot.status) ? (lot.winnerAward?.createdAt ?? lot.updatedAt).toISOString() : null,
         lotSequence: asBigInt(lot.lotSequence).toString(), version: asBigInt(lot.version).toString(),
         };
       }),
     };
   }
 
-  async getAuctionSnapshotByExternalId(externalAuctionId: string): Promise<Record<string, unknown>> {
+  async getAuctionSnapshotByExternalId(externalAuctionId: string, includeBuyerIds = false): Promise<Record<string, unknown>> {
     const auction = await this.database.prisma.auctionExecution.findUnique({ where: { externalAuctionId }, select: { id: true } });
     if (!auction) throw new DomainError('AUCTION_NOT_FOUND', 'Auction not found', 404);
-    return this.getAuctionSnapshot(auction.id);
+    return this.getAuctionSnapshot(auction.id, includeBuyerIds);
   }
 
   async getLotByExternalId(externalAuctionId: string, externalLotId: string): Promise<{ id: string; auctionId: string; mode: string; status: string; currentPriceCents: string | null; currentBidderAlias: string | null; currentBidderName: string | null; winnerName: string | null; winningAmountCents: string | null; lotSequence: string; version: string; endsAt: string | null }> {
