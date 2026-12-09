@@ -2,10 +2,56 @@ import { describe, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import { createApp } from './app.js';
+import { config } from '../config.js';
 
 const runIntegration = process.env.RUN_INTEGRATION_TESTS === 'true';
 
 describe.skipIf(!runIntegration)('auction engine API integration', () => {
+  it('records a negotiated Mercado sale once and keeps the buyer private', async () => {
+    const { app, context } = await createApp();
+    const externalAuctionId = `integration-market-sale-${randomUUID()}`;
+    const participantId = 'interest:507f1f77bcf86cd799439011';
+    try {
+      await context.executions.publish({
+        externalAuctionId,
+        title: 'Mercado',
+        mode: 'SHOPPING',
+        regulationVersion: 'v1',
+        startsAt: new Date(Date.now() - 60000).toISOString(),
+        endsAt: new Date(Date.now() + 60000).toISOString(),
+        lots: [{ externalLotId: 'market-lot', lotNumber: 1, title: 'Animal', status: 'OPEN', fixedPriceCents: '100000' }],
+      }, externalAuctionId);
+      const lot = await context.database.prisma.auctionLotExecution.findFirstOrThrow({
+        where: { auction: { externalAuctionId }, externalLotId: 'market-lot' },
+      });
+      const command = {
+        method: 'POST' as const,
+        url: `/v1/manager/lots/${lot.id}/record-sale`,
+        headers: { 'x-user-id': 'market-manager', 'x-actor-role': 'manager', 'x-internal-token': config.INTERNAL_SERVICE_TOKEN, 'idempotency-key': randomUUID() },
+        payload: { participantId, displayName: 'Comprador particular', amountCents: '95550', reason: 'Negotiated sale', expectedVersion: lot.version.toString() },
+      };
+
+      const first = await app.inject(command);
+      expect(first.statusCode).toBe(200);
+      expect((await app.inject(command)).json()).toEqual(first.json());
+      const conflict = await app.inject({
+        ...command,
+        headers: { ...command.headers, 'idempotency-key': randomUUID() },
+        payload: { ...command.payload, expectedVersion: first.json().version, amountCents: '1' },
+      });
+      expect(conflict.statusCode).toBe(409);
+
+      const publicSnapshot = await app.inject({ method: 'GET', url: `/v1/auctions/${lot.auctionId}/snapshot` });
+      expect(publicSnapshot.json().lots[0]).toMatchObject({ status: 'SOLD', winningAmountCents: '95550', winnerName: null });
+      expect(publicSnapshot.json().lots[0]).not.toHaveProperty('winnerParticipantId');
+      const sales = await context.bidding.listShoppingSales(lot.auctionId);
+      expect(sales.items).toEqual([expect.objectContaining({ participantId, displayName: 'Comprador particular', amountCents: '95550' })]);
+    } finally {
+      await context.executions.purge(externalAuctionId);
+      await app.close();
+    }
+  });
+
   it('finishes a timed auction once, after its last active lot closes', async () => {
     const { app, context } = await createApp();
     const startedAt = new Date('2026-12-01T17:00:00Z');

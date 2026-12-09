@@ -112,7 +112,7 @@ export class AuctionQueryService {
         return {
           currentBidderAlias: currentBidderAlias(auction.id, lot, name),
           currentBidderName: name,
-          winnerName: winnerName(lot, name),
+          winnerName: !includeBuyerIds && lot.winnerAward?.winnerUserId.startsWith('interest:') ? null : winnerName(lot, name),
           ...(includeBuyerIds ? { winnerParticipantId: lot.winnerAward?.winnerUserId ?? null } : {}),
           id: lot.id, externalId: lot.externalLotId, lotNumber: lot.lotNumber, title: lot.title, status: lot.status,
         startingBidCents: asBigInt(lot.startingBidCents).toString(), incrementCents: asBigInt(lot.incrementCents).toString(), secondaryIncrementCents: lot.secondaryIncrementCents == null ? null : asBigInt(lot.secondaryIncrementCents).toString(),

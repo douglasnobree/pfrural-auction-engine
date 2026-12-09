@@ -231,8 +231,11 @@ export async function createApp(context = createContext()): Promise<{ app: Fasti
     return context.manager.auctionCommand(id, action, actor.userId, idempotencyKey(request), body.expectedVersion ? BigInt(body.expectedVersion) : undefined, correlationId(request));
   });
   app.post('/v1/manager/lots/:lotId/:action', async (request) => {
-    const actor = managerFromRequest(request); const { lotId, action } = z.object({ lotId: z.string().uuid(), action: z.enum(['open', 'pause', 'resume', 'announce', 'withdraw', 'sell', 'reopen', 'replace-sale']) }).parse(request.params);
-    if (action === 'replace-sale') return context.bidding.replaceSale(lotId, actor.userId, idempotencyKey(request), correlationId(request), parseBody(managerSaleBody, request.body));
+    const actor = managerFromRequest(request); const { lotId, action } = z.object({ lotId: z.string().uuid(), action: z.enum(['open', 'pause', 'resume', 'announce', 'withdraw', 'sell', 'reopen', 'replace-sale', 'record-sale']) }).parse(request.params);
+    if (action === 'replace-sale' || action === 'record-sale') {
+      if (action === 'record-sale') internalRequest(request);
+      return context.bidding.replaceSale(lotId, actor.userId, idempotencyKey(request), correlationId(request), parseBody(managerSaleBody, request.body), action);
+    }
     const body = parseBody(managerScheduleBody, request.body);
     const version = body.expectedVersion ? BigInt(body.expectedVersion) : undefined;
     if (action === 'reopen') return context.bidding.reopenSoldLot(lotId, actor.userId, idempotencyKey(request), version, correlationId(request), body.endsAt ? new Date(body.endsAt) : undefined, body.reason);

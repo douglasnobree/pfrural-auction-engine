@@ -634,7 +634,7 @@ export class BiddingService {
     return award;
   }
 
-  async replaceSale(lotId: string, actorId: string, key: string, correlationId: string, input: { participantId: string; displayName: string; amountCents: string; reason: string; expectedVersion: string }): Promise<Record<string, unknown>> {
+  async replaceSale(lotId: string, actorId: string, key: string, correlationId: string, input: { participantId: string; displayName: string; amountCents: string; reason: string; expectedVersion: string }, action: 'replace-sale' | 'record-sale' = 'replace-sale'): Promise<Record<string, unknown>> {
     const amount = parseCents(input.amountCents);
     const reason = input.reason.trim();
     if (amount <= 0n || reason.length < 3) throw new DomainError('INVALID_SALE_ADJUSTMENT', 'A positive amount and a reason are required', 422);
@@ -642,17 +642,21 @@ export class BiddingService {
       const lot = await this.lockLot(client, lotId);
       const saved = await client.managerAction.findUnique({ where: { actorId_idempotencyKey: { actorId, idempotencyKey: key } } });
       if (saved) {
-        if (saved.action !== 'replace-sale' || saved.targetId !== lotId || !saved.result) throw new DomainError('IDEMPOTENCY_KEY_REUSED', 'Idempotency-Key was already used for another command', 409);
+        if (saved.action !== action || saved.targetId !== lotId || !saved.result) throw new DomainError('IDEMPOTENCY_KEY_REUSED', 'Idempotency-Key was already used for another command', 409);
         return saved.result as Record<string, unknown>;
       }
       if (BigInt(input.expectedVersion) !== lot.version) throw new DomainError('VERSION_CONFLICT', 'Lot version is stale', 409);
-      if (lot.status !== 'SOLD' && lot.status !== 'UNSOLD' && !(['OPEN', 'PAUSED', 'QUEUED'].includes(lot.status) && (
+      if (action === 'record-sale') {
+        if (lot.auction.mode !== 'SHOPPING' || !['OPEN', 'UNSOLD'].includes(lot.status) || !['SCHEDULED', 'RUNNING', 'PAUSED', 'FINISHED'].includes(lot.auction.status)) {
+          throw new DomainError('MARKET_SALE_UNAVAILABLE', 'Este lote não está disponível para registrar uma venda.', 409);
+        }
+      } else if (lot.status !== 'SOLD' && lot.status !== 'UNSOLD' && !(['OPEN', 'PAUSED', 'QUEUED'].includes(lot.status) && (
         lot.auction.status === 'FINISHED' || (lot.auction.mode !== 'TIMED' && lot.auction.endsAt && lot.auction.endsAt <= new Date())
       ))) {
         throw new DomainError('LOT_NOT_RETURNABLE', 'This lot has no closed result to adjust', 409);
       }
       const now = new Date();
-      const previous = await this.supersedeSale(client, lotId, now);
+      const previous = action === 'replace-sale' ? await this.supersedeSale(client, lotId, now) : null;
       const award = await client.winnerAward.create({ data: {
         lotId, activeLotId: lotId, winnerUserId: input.participantId, displayName: input.displayName, winningAmountCents: amount,
       } });
@@ -664,15 +668,17 @@ export class BiddingService {
       await client.auctionLotExecution.update({ where: { id: lotId }, data: {
         status: 'SOLD', currentPriceCents: isMarket ? null : amount, currentBidderId: isMarket ? null : input.participantId,
         currentBidderAlias: isMarket ? null : alias, availableQuantity: 0, version, lotSequence,
+        ...(action === 'record-sale' ? { endsAt: now } : {}),
       } });
       const result = {
         lotId, externalLotId: lot.externalLotId, status: 'SOLD', version: version.toString(), lotSequence: lotSequence.toString(),
         currentPriceCents: isMarket ? null : amount.toString(), currentBidderAlias: isMarket ? null : alias,
-        currentBidderName: isMarket ? null : input.displayName, winnerName: input.displayName, winningAmountCents: amount.toString(),
+        currentBidderName: isMarket ? null : input.displayName,
+        winnerName: input.participantId.startsWith('interest:') ? null : input.displayName, winningAmountCents: amount.toString(),
         availableQuantity: 0, closedAt: now.toISOString(), serverTime: now.toISOString(),
       };
       await client.managerAction.create({ data: {
-        actorId, action: 'replace-sale', targetType: 'lot', targetId: lotId, idempotencyKey: key, expectedVersion: lot.version,
+        actorId, action, targetType: 'lot', targetId: lotId, idempotencyKey: key, expectedVersion: lot.version,
         payload: { reason, previousAwardId: previous?.id ?? null, awardId: award.id, settlementId: settlement.id }, result,
       } });
       await appendDomainEvent(client, {
