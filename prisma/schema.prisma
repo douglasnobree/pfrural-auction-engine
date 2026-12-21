@@ -109,6 +109,7 @@ model AuctionExecution {
   preBidEndsAt       DateTime?     @map("pre_bid_ends_at")
   startsAt           DateTime?     @map("starts_at")
   endsAt             DateTime?     @map("ends_at")
+  synchronizedClosing Boolean      @default(false) @map("synchronized_closing")
   version            BigInt        @default(0)
   currentLotId       String?       @unique @map("current_lot_id") @db.Uuid
   currentLot         AuctionLotExecution? @relation("CurrentLot", fields: [currentLotId], references: [id])
@@ -133,6 +134,7 @@ model AuctionLotExecution {
   lotNumber             Int           @map("lot_number")
   title                 String
   status                LotStatus     @default(DRAFT)
+  statusBeforeClose     LotStatus?    @map("status_before_close")
   startingBidCents      BigInt        @default(0) @map("starting_bid_cents")
   incrementCents        BigInt        @default(1) @map("increment_cents")
   secondaryIncrementCents BigInt?     @map("secondary_increment_cents")

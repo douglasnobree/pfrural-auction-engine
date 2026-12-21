@@ -115,7 +115,7 @@ export class ExecutionPublishService {
           preBidStartsAt,
           preBidEndsAt,
           startsAt,
-          ...(isShopping ? { endsAt } : {}),
+          ...(isShopping && !auction.synchronizedClosing ? { endsAt } : {}),
           version: { increment: 1 },
         } });
       }
@@ -127,12 +127,13 @@ export class ExecutionPublishService {
         const terminal = desiredStatus === 'SOLD' || desiredStatus === 'UNSOLD';
         if (terminal && !existingStatus.has(inputLot.externalLotId)) continue;
         const canChangeSchedule = ['QUEUED', 'OPEN', 'PAUSED'].includes(existingStatus.get(inputLot.externalLotId) ?? '');
+        const lotEndsAt = auction.synchronizedClosing ? auction.endsAt : !isShopping && inputLot.endsAt ? new Date(inputLot.endsAt) : null;
         let lot = await client.auctionLotExecution.upsert({
           where: { auctionId_externalLotId: { auctionId: auction.id, externalLotId: inputLot.externalLotId } },
           create: {
             auctionId: auction.id, externalLotId: inputLot.externalLotId, lotNumber: inputLot.lotNumber, title: inputLot.title, status: desiredStatus,
             startingBidCents: BigInt(inputLot.startingBidCents ?? '0'), incrementCents: isShopping ? 1n : BigInt(inputLot.incrementCents ?? '1'), secondaryIncrementCents: isShopping || inputLot.secondaryIncrementCents == null ? null : BigInt(inputLot.secondaryIncrementCents), reservePriceCents: inputLot.reservePriceCents ? BigInt(inputLot.reservePriceCents) : null, fixedPriceCents: isShopping && inputLot.fixedPriceCents ? BigInt(inputLot.fixedPriceCents) : null,
-            quantity: isShopping ? 1 : inputLot.quantity ?? 1, availableQuantity: isShopping ? 1 : inputLot.quantity ?? 1, startsAt: inputLot.startsAt ? new Date(inputLot.startsAt) : null, endsAt: isShopping ? null : inputLot.endsAt ? new Date(inputLot.endsAt) : null,
+            quantity: isShopping ? 1 : inputLot.quantity ?? 1, availableQuantity: isShopping ? 1 : inputLot.quantity ?? 1, startsAt: inputLot.startsAt ? new Date(inputLot.startsAt) : null, endsAt: lotEndsAt,
           },
           update: {
             title: inputLot.title,
@@ -163,8 +164,7 @@ export class ExecutionPublishService {
                 : {}
               : { fixedPriceCents: null }),
             ...(canChangeSchedule && startsChanged ? { startsAt: inputLot.startsAt ? new Date(inputLot.startsAt) : null } : {}),
-            ...(canChangeSchedule && isShopping ? { endsAt: null } : {}),
-            ...(canChangeSchedule && !isShopping && inputLot.endsAt ? { endsAt: new Date(inputLot.endsAt) } : {}),
+            ...(canChangeSchedule && (auction.synchronizedClosing || isShopping || inputLot.endsAt) ? { endsAt: lotEndsAt } : {}),
           },
         });
         if (!terminal && auction.status === 'SCHEDULED' && ['QUEUED', 'OPEN', 'PAUSED'].includes(lot.status) && lot.status !== desiredStatus) {

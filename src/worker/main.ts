@@ -20,7 +20,7 @@ const closeDueLots = async (): Promise<void> => {
     where: {
       status: 'OPEN',
       endsAt: { lte: new Date() },
-      auction: { OR: [{ mode: { not: 'LIVE' } }, { status: 'RUNNING' }] },
+      auction: { synchronizedClosing: false, OR: [{ mode: { not: 'LIVE' } }, { status: 'RUNNING' }] },
     },
     select: { id: true, version: true },
     take: 100,

@@ -9,6 +9,8 @@ import type { AuctionStatus, LotStatus } from '../../domain/types.js';
 import { BiddingService } from '../bidding/bidding.service.js';
 import { assertStreamPlayback } from '../../domain/stream.js';
 
+const activeLotStatuses: LotStatus[] = ['OPEN', 'PAUSED', 'QUEUED', 'CLOSING'];
+
 export class ManagerService {
   constructor(private readonly database: Database, private readonly bidding: BiddingService) {}
 
@@ -24,9 +26,10 @@ export class ManagerService {
       if (expectedVersion !== undefined && expectedVersion !== auction.version) throw new DomainError('VERSION_CONFLICT', 'Auction version is stale', 409, { currentVersion: auction.version.toString() });
       assertAuctionTransition(auction.status, target[action], auction.mode);
       if (deadlineCutoff && (!auction.endsAt || auction.endsAt > deadlineCutoff)) throw new DomainError('VERSION_CONFLICT', 'Auction deadline changed', 409);
-      if (action === 'finish' && (auction.mode !== 'LIVE' || deadlineCutoff)) {
-        const lots = await client.auctionLotExecution.findMany({ where: { auctionId, status: { in: ['OPEN', 'PAUSED', 'CLOSING'] } }, select: { id: true } });
-        for (const lot of lots) await this.bidding.closeLotInTransaction(client, lot.id, correlationId, actorId);
+      if (action === 'finish' && (auction.mode !== 'LIVE' || deadlineCutoff || auction.synchronizedClosing)) {
+        const statuses = auction.synchronizedClosing ? activeLotStatuses : activeLotStatuses.filter((status) => status !== 'QUEUED');
+        const lots = await client.auctionLotExecution.findMany({ where: { auctionId, status: { in: statuses } }, select: { id: true } });
+        for (const lot of lots) await this.bidding.closeLotInTransaction(client, lot.id, correlationId, actorId, undefined, auction.synchronizedClosing);
       }
       const version = auction.version + 1n;
       await client.auctionExecution.update({ where: { id: auctionId }, data: { status: target[action], version } });
@@ -114,20 +117,33 @@ export class ManagerService {
       if (!['SCHEDULED', 'RUNNING', 'PAUSED', 'FINISHED'].includes(auction.status) || (auction.startsAt && now < auction.startsAt)) {
         throw new DomainError('AUCTION_NOT_EXTENDABLE', 'This auction cannot be extended in its current state', 409);
       }
-      const active = { auctionId, status: { in: ['OPEN', 'PAUSED', 'QUEUED'] as LotStatus[] } };
+      const reopening = auction.status === 'FINISHED';
+      const synchronizedClosing = reopening || auction.synchronizedClosing;
+      const active = { auctionId, status: { in: reopening ? [...activeLotStatuses, 'UNSOLD' as const] : activeLotStatuses } };
       const available = await client.auctionLotExecution.findFirst({ where: active, select: { id: true } });
-      if (!available) throw new DomainError('LOT_REQUIRED_TO_EXTEND', 'Return a lot to reopen this auction', 409);
+      if (!available) throw new DomainError('LOT_REQUIRED_TO_EXTEND', 'The auction has no lots available to resume', 409);
       let updatedLots: Array<{ externalLotId: string; status: string; lotSequence: string; endsAt: string }> = [];
-      if (auction.mode !== 'SHOPPING') {
+      if (reopening) {
+        for (const status of ['OPEN', 'PAUSED', 'QUEUED'] as const) {
+          await client.auctionLotExecution.updateMany({
+            where: {
+              auctionId, status: 'UNSOLD',
+              ...(status === 'OPEN' ? { OR: [{ statusBeforeClose: null }, { statusBeforeClose: { in: ['OPEN', 'CLOSING'] } }] } : { statusBeforeClose: status }),
+            },
+            data: { status },
+          });
+        }
+      }
+      if (auction.mode !== 'SHOPPING' || synchronizedClosing) {
         const lots = await client.auctionLotExecution.updateManyAndReturn({
-          where: { ...active, ...(auction.status === 'FINISHED' ? {} : { OR: [{ endsAt: null }, { endsAt: { lt: endsAt } }] }) },
+          where: { ...active, ...(synchronizedClosing ? {} : { OR: [{ endsAt: null }, { endsAt: { lt: endsAt } }] }) },
           data: { endsAt, version: { increment: 1 }, lotSequence: { increment: 1 } },
           select: { externalLotId: true, status: true, lotSequence: true },
         });
         updatedLots = lots.map((lot) => ({ externalLotId: lot.externalLotId, status: lot.status, lotSequence: lot.lotSequence.toString(), endsAt: endsAt.toISOString() }));
       }
       const status = auction.status === 'PAUSED' ? 'PAUSED' : 'RUNNING';
-      const updated = await client.auctionExecution.update({ where: { id: auctionId }, data: { status, endsAt, version: { increment: 1 } } });
+      const updated = await client.auctionExecution.update({ where: { id: auctionId }, data: { status, endsAt, synchronizedClosing, version: { increment: 1 } } });
       const response = { auctionId, externalAuctionId: auction.externalAuctionId, status, endsAt: endsAt.toISOString(), version: updated.version.toString(), lots: updatedLots, serverTime: now.toISOString() };
       await this.saveAction(client, actorId, 'extend', 'auction', auctionId, key, expectedVersion, response);
       await appendDomainEvent(client, {
@@ -141,6 +157,7 @@ export class ManagerService {
   async finishExpiredTimedAuctions(now = new Date()): Promise<number> {
     const eligible: Prisma.AuctionExecutionWhereInput = {
       mode: 'TIMED',
+      synchronizedClosing: false,
       status: { in: ['SCHEDULED', 'RUNNING', 'PAUSED'] },
       startsAt: { lte: now },
       lots: {
@@ -180,6 +197,7 @@ export class ManagerService {
     const due = await this.database.prisma.auctionExecution.findMany({
       where: {
         endsAt: { lte: now }, OR: [
+          { synchronizedClosing: true, status: { in: ['RUNNING', 'PAUSED'] } },
           { mode: 'LIVE', status: { in: ['RUNNING', 'PAUSED'] } },
           { mode: 'SHOPPING', status: { in: ['SCHEDULED', 'RUNNING', 'PAUSED'] } },
         ],
@@ -237,6 +255,8 @@ export class ManagerService {
         where: { id: lot.auctionId },
         select: {
           status: true,
+          endsAt: true,
+          synchronizedClosing: true,
           currentLotId: true,
           currentLot: { select: { status: true } },
         },
@@ -257,6 +277,9 @@ export class ManagerService {
           !auction.currentLot ||
           ['SOLD', 'UNSOLD', 'CANCELLED'].includes(auction.currentLot.status));
       const openingTime = new Date();
+      const openingDeadline = !openingNow ? undefined : auction?.synchronizedClosing
+        ? auction.endsAt
+        : !lot.endsAt || lot.endsAt <= openingTime ? new Date(openingTime.getTime() + 30 * 60 * 1000) : undefined;
       await client.auctionLotExecution.update({
         where: { id: lotId },
         data: {
@@ -264,7 +287,7 @@ export class ManagerService {
           version,
           lotSequence,
           ...(openingNow && (!lot.startsAt || lot.startsAt > openingTime) ? { startsAt: openingTime } : {}),
-          ...(openingNow && (!lot.endsAt || lot.endsAt <= openingTime) ? { endsAt: new Date(openingTime.getTime() + 30 * 60 * 1000) } : {}),
+          ...(openingDeadline !== undefined ? { endsAt: openingDeadline } : {}),
         },
       });
       if (promotesCurrentLot) {
@@ -280,7 +303,7 @@ export class ManagerService {
         version: version.toString(),
         lotSequence: lotSequence.toString(),
         startsAt: openingNow && (!lot.startsAt || lot.startsAt > openingTime) ? openingTime.toISOString() : lot.startsAt?.toISOString() ?? null,
-        endsAt: openingNow && (!lot.endsAt || lot.endsAt <= openingTime) ? new Date(openingTime.getTime() + 30 * 60 * 1000).toISOString() : lot.endsAt?.toISOString() ?? null,
+        endsAt: (openingDeadline === undefined ? lot.endsAt : openingDeadline)?.toISOString() ?? null,
         serverTime: new Date().toISOString(),
       };
       await this.saveAction(client, actorId, action, 'lot', lotId, idempotencyKey, expectedVersion, response);

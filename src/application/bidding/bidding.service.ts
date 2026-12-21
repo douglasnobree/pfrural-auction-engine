@@ -461,10 +461,10 @@ export class BiddingService {
     return this.database.transaction((client) => this.closeLotInTransaction(client, lotId, correlationId, actorId, expectedVersion));
   }
 
-  async closeLotInTransaction(client: PrismaTransaction, lotId: string, correlationId: string, actorId?: string, expectedVersion?: bigint): Promise<Record<string, unknown>> {
+  async closeLotInTransaction(client: PrismaTransaction, lotId: string, correlationId: string, actorId?: string, expectedVersion?: bigint, closeQueued = false): Promise<Record<string, unknown>> {
     const lot = await this.lockLot(client, lotId);
     if (lot.status === 'SOLD' || lot.status === 'UNSOLD') return this.loadClosedResult(client, lot);
-    if (!['OPEN', 'PAUSED', 'CLOSING'].includes(lot.status)) throw new DomainError('LOT_NOT_CLOSABLE', 'Lot is not open for closing', 409);
+    if (!['OPEN', 'PAUSED', 'CLOSING'].includes(lot.status) && !(closeQueued && lot.status === 'QUEUED')) throw new DomainError('LOT_NOT_CLOSABLE', 'Lot is not open for closing', 409);
     if (expectedVersion !== undefined && expectedVersion !== lot.version) throw new DomainError('VERSION_CONFLICT', 'Lot version is stale', 409, { currentVersion: lot.version.toString() });
     const nextSequence = lot.lotSequence + 1n;
     const winner = lot.currentBidderId && lot.currentPriceCents ? lot.currentBidderId : null;
@@ -494,7 +494,7 @@ export class BiddingService {
       settlementId = settlement.id;
     }
     const newVersion = lot.version + 1n;
-    await client.auctionLotExecution.update({ where: { id: lot.id }, data: { status, lotSequence: nextSequence, version: newVersion } });
+    await client.auctionLotExecution.update({ where: { id: lot.id }, data: { status, statusBeforeClose: lot.status, lotSequence: nextSequence, version: newVersion } });
     const payload = {
       lotId: lot.id, externalLotId: lot.externalLotId, status, lotSequence: nextSequence.toString(), version: newVersion.toString(),
       currentPriceCents: lot.currentPriceCents?.toString() ?? null, currentBidderAlias: winner ? participantAlias(lot.auctionId, winner, winnerName) : null,
@@ -559,11 +559,12 @@ export class BiddingService {
 
       const award = await this.supersedeSale(client, lotId, now);
       const reopensAuction = Boolean(newDeadline && (auction.status === 'FINISHED' || (auction.endsAt && auction.endsAt <= now)));
-      const extendsMarket = Boolean(isMarket && newDeadline && (!auction.endsAt || newDeadline > auction.endsAt));
+      const extendsMarket = Boolean(isMarket && !auction.synchronizedClosing && newDeadline && (!auction.endsAt || newDeadline > auction.endsAt));
       let updatedAuction: { version: bigint; endsAt: Date | null } | undefined;
       if (reopensAuction || extendsMarket) {
         const updated = await client.auctionExecution.update({ where: { id: auction.id }, data: {
           status: 'RUNNING', endsAt: isMarket || auction.mode === 'LIVE' ? newDeadline : null,
+          ...(reopensAuction ? { synchronizedClosing: false } : {}),
           ...(reopensAuction ? { currentLotId: lotId } : {}), version: { increment: 1 },
         } });
         updatedAuction = updated;
@@ -584,6 +585,7 @@ export class BiddingService {
         endsAt = new Date(now.getTime() + 30 * 60 * 1000);
       }
       if (!newDeadline && endsAt && auction.endsAt && endsAt > auction.endsAt) endsAt = auction.endsAt;
+      if (auction.synchronizedClosing && !reopensAuction) endsAt = updatedAuction?.endsAt ?? auction.endsAt;
       const reopened = await client.auctionLotExecution.update({
         where: { id: lotId },
         data: {
@@ -1090,7 +1092,7 @@ export class BiddingService {
     if (lot.status !== 'OPEN') throw new DomainError('LOT_NOT_OPEN', 'Lot is not open for bids', 409);
     if (input.expectedVersion !== undefined && input.expectedVersion !== lot.version) throw new DomainError('VERSION_CONFLICT', 'Lot version is stale', 409, { currentVersion: lot.version.toString() });
     const now = Date.now();
-    if (lot.auction.mode === 'LIVE' && lot.auction.endsAt && now >= lot.auction.endsAt.getTime()) throw new DomainError('LOT_ENDED', 'This auction has ended', 409);
+    if ((lot.auction.mode === 'LIVE' || lot.auction.synchronizedClosing) && lot.auction.endsAt && now >= lot.auction.endsAt.getTime()) throw new DomainError('LOT_ENDED', 'This auction has ended', 409);
     if (!preBidWindow && lot.auction.mode !== 'LIVE' && lot.startsAt && now < lot.startsAt.getTime()) throw new DomainError('LOT_NOT_STARTED', 'Lot has not started', 409);
     if (lot.endsAt && now >= lot.endsAt.getTime()) throw new DomainError('LOT_ENDED', 'Lot has ended', 409);
     if (!allowUnapprovedRegistration) {
@@ -1199,7 +1201,7 @@ export class BiddingService {
     });
     let endsAt = lot.endsAt;
     let timerExtended = false;
-    if (endsAt && lot.extensionWindowSeconds > 0 && lot.extensionSeconds > 0 && endsAt.getTime() - Date.now() <= lot.extensionWindowSeconds * 1000 && (lot.maxExtensions === null || lot.extensionCount < lot.maxExtensions)) {
+    if (!lot.auction.synchronizedClosing && endsAt && lot.extensionWindowSeconds > 0 && lot.extensionSeconds > 0 && endsAt.getTime() - Date.now() <= lot.extensionWindowSeconds * 1000 && (lot.maxExtensions === null || lot.extensionCount < lot.maxExtensions)) {
       endsAt = new Date(endsAt.getTime() + lot.extensionSeconds * 1000);
       timerExtended = true;
     }
